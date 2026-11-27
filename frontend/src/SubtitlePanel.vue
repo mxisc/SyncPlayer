@@ -9,7 +9,8 @@ type Provider={id:string;name:string;base_url:string};
 type Profile={provider:string;base_url:string;model:string;json_mode:boolean;has_key:boolean;model_selected:boolean};
 type Settings={selected:string;providers:Provider[];profiles:Profile[]};
 type API={FetchAIModels:(provider:string)=>Promise<string[]>;AISettings:()=>Promise<Settings>;SaveAIProfile:(profile:Profile,key:string)=>Promise<Settings>;DeleteAIKey:(provider:string)=>Promise<Settings>;PlaybackSubtitle:(text:string)=>Promise<void>;StartSubtitles:(key:string,language:string,time:number,lowSpeech:boolean)=>Promise<void>;StopSubtitles:()=>Promise<void>;ResetSubtitleCache:()=>Promise<void>;SubtitleState:(time:number)=>Promise<State>};
-const api=()=>(window as unknown as {go:{main:{App:API}}}).go.main.App;
+const bridge=()=>(window as unknown as {go?:{main?:{App?:API}}}).go?.main?.App;
+const api=()=>bridge()!;
 const savedKey=ref(false),lowSpeech=ref(true),configReady=ref(false);
 const providers=ref<Provider[]>([]),profiles=ref<Profile[]>([]),provider=ref('deepseek'),baseURL=ref(''),model=ref('');
 const chosenProvider=computed(()=>providers.value.find(p=>p.id===provider.value));
@@ -68,8 +69,8 @@ watch(()=>props.time,updateCaption);
 watch(enabled,updateCaption);
 
 watch(()=>props.source,()=>{generation++;enabled.value=false;busy.value=false;cues=[];processed.value=0;message.value='';clearTrack();api().StopSubtitles().catch(()=>{});});
-onMounted(()=>{api().AISettings().then(async settings=>{applySettings(settings);if(!model.value&&savedKey.value)await fetchModels()}).catch(error=>message.value=String(error));timer=window.setInterval(readState,500);});
-onBeforeUnmount(()=>{closeModels();generation++;window.clearInterval(timer);clearTrack();key.value='';api().StopSubtitles().catch(()=>{});});
+onMounted(()=>{const app=bridge();if(!app)return;app.AISettings().then(async settings=>{applySettings(settings);if(!model.value&&savedKey.value)await fetchModels()}).catch(error=>message.value=String(error));timer=window.setInterval(readState,500);});
+onBeforeUnmount(()=>{closeModels();generation++;window.clearInterval(timer);clearTrack();key.value='';bridge()?.StopSubtitles().catch(()=>{});});
 </script>
 <template>
   <section class="side-section">

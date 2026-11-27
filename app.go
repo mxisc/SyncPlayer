@@ -32,6 +32,13 @@ type App struct {
 	handy               *handy.Client
 	deviceMode          string
 	mu                  sync.Mutex
+	outputMu            sync.Mutex
+	syncSource          string
+	audioPath           string
+	audioDeoSource      string
+	audioGeneration     uint64
+	audioCancel         context.CancelFunc
+	audioSync           media.AudioSync
 	script              script.Script
 	media               *media.Server
 	lastCycle           int
@@ -73,6 +80,9 @@ func NewApp() (*App, error) {
 				a.script = script.Script{}
 				a.deoScriptSource = ""
 			}
+			if reason == "disconnect" || a.audioDeoSource != a.deo.Snapshot().Source {
+				a.setAudioMediaLocked("", "")
+			}
 			a.mu.Unlock()
 		}
 		a.Stop()
@@ -83,6 +93,9 @@ func (a *App) startup(ctx context.Context) { a.ctx = ctx; diagnostics.Event("app
 func (a *App) shutdown(ctx context.Context) {
 	diagnostics.Event("app.shutdown.begin", nil)
 	a.stopDeoAuto()
+	a.mu.Lock()
+	a.setAudioMediaLocked("", "")
+	a.mu.Unlock()
 	a.subtitles.Stop()
 	a.library.Cancel()
 	a.deo.Disconnect()
@@ -161,6 +174,12 @@ func (a *App) SavedHandyKey() (string, error) {
 	return string(data), nil
 }
 func (a *App) Stop() error {
+	a.outputMu.Lock()
+	defer a.outputMu.Unlock()
+	return a.stopOutput()
+}
+
+func (a *App) stopOutput() error {
 	a.mu.Lock()
 	a.lastCycle = -1
 	a.cycleUntil = time.Time{}
@@ -195,6 +214,8 @@ func (a *App) TickDeo(offset int64, stroke, vibration bool) error {
 	return a.Tick(ms, stroke, vibration)
 }
 func (a *App) Tick(ms int64, stroke bool, vibration bool) error {
+	a.outputMu.Lock()
+	defer a.outputMu.Unlock()
 	if ms < 0 {
 		return errors.New("播放参数无效")
 	}
@@ -204,21 +225,25 @@ func (a *App) Tick(ms int64, stroke bool, vibration bool) error {
 	vr := a.playbackMode == "deovr"
 
 	matchedSource := a.deoScriptSource
+	deviceMode := a.deviceMode
+	actions := a.script
+	audioMode := a.syncSource == "audio"
+	audio := a.audioSync
+	if audioMode {
+		matchedSource = a.audioDeoSource
+		actions = audio.Motion
+	}
 	a.mu.Unlock()
 	if vr {
 		state := a.deo.Snapshot()
 		if matchedSource != state.Source || !state.Connected || !state.Loaded || state.Paused || state.Seeking || state.Buffering {
-			return a.Stop()
+			return a.stopOutput()
 		}
 		rate = state.Rate
 		if rate <= 0 {
-			return a.Stop()
+			return a.stopOutput()
 		}
 	}
-	a.mu.Lock()
-	deviceMode := a.deviceMode
-	actions := a.script
-	a.mu.Unlock()
 	if deviceMode == "internet" {
 		return a.handy.Tick(actions, ms, rate, stroke && len(actions.Actions) > 1 && ms < actions.Actions[len(actions.Actions)-1].At)
 	}
@@ -231,11 +256,25 @@ func (a *App) Tick(ms int64, stroke bool, vibration bool) error {
 		}
 		return a.device.FollowScript(actions.Actions, ms, rate)
 	}
+	if audioMode {
+		level := audio.Level(ms)
+		vibrationLevel, strokeLevel := 0, 0
+		if vibration {
+			vibrationLevel = level
+		}
+		if stroke {
+			strokeLevel = level
+		}
+		if err := a.device.Vibration(vibrationLevel); err != nil {
+			return err
+		}
+		return a.device.Motion(strokeLevel, "stroke")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	vibrationLevel := 0
 	if vibration {
-		vibrationLevel = a.script.Level(ms)
+		vibrationLevel = actions.Level(ms)
 	}
 	if e := a.device.Vibration(vibrationLevel); e != nil {
 		return e
@@ -246,7 +285,7 @@ func (a *App) Tick(ms int64, stroke bool, vibration bool) error {
 		a.fastOutput = false
 		return a.device.StopStroke()
 	}
-	i, cycle, ok := a.script.CycleAt(ms)
+	i, cycle, ok := actions.CycleAt(ms)
 	if ok && float64(cycle.End-cycle.Start)/rate < script.CycleMS[10] {
 		if i != a.lastCycle || !a.fastOutput {
 			diagnostics.Event("playback.cycle.saturated", map[string]any{"index": i, "script_period_ms": cycle.End - cycle.Start, "level": 10})
@@ -353,6 +392,7 @@ func (a *App) loadVideo(p string) (*VideoSelection, error) {
 	a.Stop()
 	a.mu.Lock()
 	a.script = script.Script{}
+	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
 	ext := strings.ToLower(filepath.Ext(p))
 	if (ext == ".ts" || ext == ".mts" || ext == ".m2ts") && !library.IsTransportStream(p) {
@@ -396,6 +436,9 @@ func (a *App) loadVideo(p string) (*VideoSelection, error) {
 	}
 	a.subtitles.Select(p)
 	a.mu.Lock()
+	if a.playbackMode == "mpv" {
+		a.setAudioMediaLocked(p, "")
+	}
 	a.audioOnly = audio
 	a.mediaLoaded = true
 	a.mu.Unlock()
@@ -481,6 +524,7 @@ func (a *App) SetPlaybackMode(mode string) error {
 	a.playbackMode = mode
 	a.audioOnly = false
 	a.mediaLoaded = false
+	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
 	a.player.Visible(false)
 	if mode == "deovr" {
@@ -511,6 +555,7 @@ func (a *App) FollowDeoMedia(source string) *VideoSelection {
 	a.mu.Lock()
 	a.script = script.Script{}
 	a.deoScriptSource = ""
+	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
 	path := a.media.Resolve(a.deo.ReportedPath(source))
 	if path == "" && a.deo.IsLocal() {
@@ -528,6 +573,11 @@ func (a *App) FollowDeoMedia(source string) *VideoSelection {
 		return result
 	}
 	result.Name = filepath.Base(path)
+	a.mu.Lock()
+	if a.playbackMode == "deovr" && a.deo.Snapshot().Source == source {
+		a.setAudioMediaLocked(path, source)
+	}
+	a.mu.Unlock()
 	data, err := os.ReadFile(library.ScriptPath(path))
 	if err != nil {
 		result.Warning = "未找到同名脚本，设备动作已停止"

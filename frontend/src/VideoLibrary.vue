@@ -6,7 +6,8 @@ const emit=defineEmits<{select:[id:string];expand:[expanded:boolean];queue:[ids:
 type Entry={id:string;name:string;folder:string;kind:string;has_script:boolean};
 type State={directory:string;items:Entry[];skipped:number;scanning?:boolean;directories?:number;found?:number};
 type API={LibraryState:()=>Promise<State>;ScanLibrary:(choose:boolean)=>Promise<State|null>;CancelLibraryScan:()=>Promise<void>};
-const api=()=>(window as unknown as {go:{main:{App:API}}}).go.main.App;
+const bridge=()=>(window as unknown as {go?:{main?:{App?:API}}}).go?.main?.App;
+const api=()=>bridge()!;
 const directory=ref(''),items=ref<Entry[]>([]),query=ref(''),scanning=ref(false),scanPending=ref(false),message=ref(''),limit=ref(100);let generation=0;
 const scannedDirectories=ref(0),foundMedia=ref(0);let progressTimer:number|undefined,progressReading=false;
 async function readProgress(){if(progressReading||!scanPending.value)return;progressReading=true;const current=generation;try{const state=await api().LibraryState();if(current===generation&&scanPending.value){scanning.value=!!state.scanning;if(state.scanning){scannedDirectories.value=state.directories||0;foundMedia.value=state.found||0}}}finally{progressReading=false}}
@@ -25,8 +26,8 @@ watch([query,available],()=>{limit.value=100;page.value=1});
 function apply(state:State){directory.value=state.directory;items.value=state.items||[];limit.value=100;message.value=state.skipped?`${state.skipped} 个位置无法访问`:''}
 async function scan(choose:boolean){if(scanPending.value)return;scanPending.value=true;scanning.value=false;scannedDirectories.value=0;foundMedia.value=0;message.value='';progressTimer=window.setInterval(()=>readProgress().catch(()=>{}),500);const current=++generation;try{const state=await api().ScanLibrary(choose);if(state&&current===generation)apply(state)}catch(error){if(current===generation)message.value=String(error)}finally{if(current===generation){scanning.value=false;scanPending.value=false;window.clearInterval(progressTimer)}}}
 async function cancel(){window.clearInterval(progressTimer);generation++;scanning.value=false;scanPending.value=false;await api().CancelLibraryScan().catch(()=>{})}
-onMounted(()=>api().LibraryState().then(apply).catch(()=>{}));
-onBeforeUnmount(()=>{window.clearInterval(progressTimer);generation++;api().CancelLibraryScan().catch(()=>{})});
+onMounted(()=>bridge()?.LibraryState().then(apply).catch(()=>{}));
+onBeforeUnmount(()=>{window.clearInterval(progressTimer);generation++;bridge()?.CancelLibraryScan().catch(()=>{})});
 </script>
 <template>
  <section class="side-section video-library">
