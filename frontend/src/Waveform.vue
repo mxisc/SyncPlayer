@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import {computed,ref,watch,onMounted,onBeforeUnmount} from 'vue';
 import {indexAt,positionAt,peakTimes,frequencyAt,formatTime,type Action} from './timeline';
-const props=defineProps<{points:Action[];demo:boolean;audio:boolean;showLevel:boolean;emptyText:string;time:number;duration:number;offset:number;output:number;canSeek:boolean}>();
+import {waveformSamples} from './waveformSamples';
+const props=defineProps<{points:Action[];demo:boolean;audio:boolean;showLevel:boolean;emptyText:string;time:number;duration:number;offset:number;output:number;canSeek:boolean;title?:string}>();
 const emit=defineEmits<{seek:[videoSeconds:number];'seek-start':[];'seek-preview':[videoSeconds:number];'seek-end':[videoSeconds:number];'seek-cancel':[]}>();
 const canvas=ref<HTMLCanvasElement>(),zoom=ref(1),center=ref(0),follow=ref(true);let observer:ResizeObserver;
 const peaks=computed(()=>peakTimes(props.points));
@@ -15,8 +16,11 @@ function waveformPosition(at:number){
 const position=computed(()=>waveformPosition(scriptTime.value));
 const frequency=computed(()=>frequencyAt(peaks.value,scriptTime.value));
 function draw(){
- const element=canvas.value;if(!element)return;const ctx=element.getContext('2d');if(!ctx)return;
- const width=element.clientWidth,height=element.clientHeight,dpr=window.devicePixelRatio||1;
+ const element=canvas.value;if(!element)return;
+ const width=element.clientWidth,height=element.clientHeight;
+ if(width<=0||height<=0)return;
+ const ctx=element.getContext('2d');if(!ctx)return;
+ const dpr=window.devicePixelRatio||1;
  if(element.width!==Math.round(width*dpr)||element.height!==Math.round(height*dpr)){element.width=Math.round(width*dpr);element.height=Math.round(height*dpr);}
  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,width,height);
  const left=34,right=width-12,top=12,bottom=height-28,w=right-left,h=bottom-top;
@@ -28,23 +32,21 @@ function draw(){
  ctx.save();ctx.beginPath();ctx.rect(left,top,w,h);ctx.clip();
  // Keep per-pixel extrema for long, dense scripts; this preserves spikes
  // without generating a huge SVG or drawing every point on every frame.
- const first=Math.max(0,indexAt(props.points,start.value));let end=first;
+ let first=Math.max(0,indexAt(props.points,start.value));
+ if(props.points[first].at<start.value)first++;
+ let end=first;
  while(end<props.points.length&&props.points[end].at<=start.value+span.value)end++;
  const dense=end-first>w*3;
  ctx.strokeStyle='#5d93db';ctx.lineWidth=1.3;ctx.beginPath();
- if(dense){let column=-1,min=100,max=0;const flush=()=>{if(column<0)return;ctx.moveTo(left+column,y(min));ctx.lineTo(left+column,y(max));};for(let i=first;i<end;i++){const p=props.points[i],next=Math.floor(x(p.at)-left);if(next!==column){flush();column=next;min=p.pos;max=p.pos;}else{min=Math.min(min,p.pos);max=Math.max(max,p.pos);}}flush();}
- else {
-  let previous=waveformPosition(start.value);
-  ctx.moveTo(x(start.value),y(previous));
-  for(let i=first;i<end;i++){
-   const p=props.points[i];
-   if(props.audio&&p.at<start.value)continue;
-   if(props.audio)ctx.lineTo(x(p.at),y(previous));
-   ctx.lineTo(x(p.at),y(p.pos));
-   previous=p.pos;
-  }
-  ctx.lineTo(x(start.value+span.value),y(waveformPosition(start.value+span.value)));
+ let previous=waveformPosition(start.value);
+ ctx.moveTo(left,y(previous));
+ const points=dense?waveformSamples(props.points,first,end,at=>Math.floor(x(at)-left)):props.points.slice(first,end);
+ for(const p of points){
+  if(props.audio)ctx.lineTo(x(p.at),y(previous));
+  ctx.lineTo(x(p.at),y(p.pos));
+  previous=p.pos;
  }
+ ctx.lineTo(right,y(waveformPosition(start.value+span.value)));
  ctx.stroke();
  const cursor=x(scriptTime.value);if(cursor>=left&&cursor<=right){ctx.strokeStyle='#cbba7d';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(cursor,top);ctx.lineTo(cursor,bottom);ctx.stroke();ctx.fillStyle='#cbba7d';ctx.beginPath();ctx.arc(cursor,y(position.value),3,0,Math.PI*2);ctx.fill();}
  ctx.restore();
@@ -61,7 +63,7 @@ watch(()=>[props.points,props.duration,props.emptyText],()=>{center.value=script
 watch([zoom,center,follow],draw);
 onMounted(()=>{observer=new ResizeObserver(draw);observer.observe(canvas.value!);draw()});onBeforeUnmount(()=>observer?.disconnect());
 </script>
-<template><section class="waveform"><div class="wave-head"><strong>{{demo?'音轨波形（模拟）':audio?'音轨波形':'脚本波形'}}</strong><div class="wave-stats"><span>{{audio?'音量强度':'脚本位置'}} <b>{{position.toFixed(0)}}</b> / 100</span><span v-if="!audio||showLevel">计划档位 <b>{{output}}</b> 档</span><span v-if="!audio">脚本频率 <b>{{frequency.toFixed(2)}}</b> Hz</span></div></div><canvas ref="canvas" @pointerdown="beginSeek" @pointermove="moveSeek" @pointerup="endSeek" @pointercancel="cancelSeek" @lostpointercapture="cancelSeek" :class="{seekable:canSeek}" :aria-label="audio?'音轨音量波形':'脚本动作波形'"></canvas><div class="wave-controls"><span>{{formatTime(scriptTime)}} / {{formatTime(total)}}</span><label>缩放<select v-model.number="zoom" @change="changeZoom"><option :value="1">全段</option><option :value="2">2 倍</option><option :value="5">5 倍</option><option :value="10">10 倍</option><option :value="20">20 倍</option></select></label><label class="follow"><input type="checkbox" v-model="follow">跟随播放</label></div><input v-if="zoom>1&&!follow" class="pan" type="range" min="0" :max="total" v-model.number="center" aria-label="浏览波形时间范围"></section></template>
+<template><section class="waveform"><div class="wave-head"><strong>{{title||(demo?'音轨波形（模拟）':audio?'音轨波形':'脚本波形')}}</strong><div class="wave-stats"><span>{{audio?'音量强度':'脚本位置'}} <b>{{position.toFixed(0)}}</b> / 100</span><span v-if="!audio||showLevel">计划档位 <b>{{output}}</b> 档</span><span v-if="!audio">脚本频率 <b>{{frequency.toFixed(2)}}</b> Hz</span></div></div><canvas ref="canvas" @pointerdown="beginSeek" @pointermove="moveSeek" @pointerup="endSeek" @pointercancel="cancelSeek" @lostpointercapture="cancelSeek" :class="{seekable:canSeek}" :aria-label="audio?'音轨音量波形':'脚本动作波形'"></canvas><div class="wave-controls"><span>{{formatTime(scriptTime)}} / {{formatTime(total)}}</span><label>缩放<select v-model.number="zoom" @change="changeZoom"><option :value="1">全段</option><option :value="2">2 倍</option><option :value="5">5 倍</option><option :value="10">10 倍</option><option :value="20">20 倍</option></select></label><label v-if="zoom>1" class="follow"><input type="checkbox" v-model="follow">跟随播放</label></div><input v-if="zoom>1&&!follow" class="pan" type="range" min="0" :max="total" v-model.number="center" aria-label="浏览波形时间范围"></section></template>
 <style scoped>
 .waveform{background:#131822;border:1px solid #262e3c;border-radius:12px;padding:14px 16px}.wave-head,.wave-controls{display:flex;align-items:center;justify-content:space-between;gap:16px}.wave-head strong{font-size:14px;color:#dae5f6}.wave-stats{display:flex;gap:20px;font-size:12px;color:#96a8c3}.wave-stats b{font-weight:600;color:#82e1d1;font-variant-numeric:tabular-nums}canvas{display:block;width:100%;height:120px;margin:8px 0}.seekable{cursor:crosshair;touch-action:none}.wave-controls{font-size:12px;color:#a2b2cb}.wave-controls>span{flex:1;font-variant-numeric:tabular-nums}.wave-controls label{display:flex;flex-direction:row;align-items:center;gap:8px;font-size:12px}.wave-controls select{padding:4px 8px}.follow input{margin:0;accent-color:#63dcc8}.pan{width:100%;margin-top:10px}.waveform p{font-size:11px;color:#7e8fa9;margin:9px 0 2px}.wave-controls small{color:#7e8fa9}@media(max-width:900px){.wave-stats{gap:10px}}
 </style>

@@ -127,3 +127,108 @@ func TestRetimedScriptAndErrors(t *testing.T) {
 		t.Fatal("failed handshake reported connected")
 	}
 }
+
+func TestHandyMoveAndPattern(t *testing.T) {
+	var mu sync.Mutex
+	var ops []string
+	var lastMode int
+	var lastXPT map[string]any
+	var lastPlay map[string]int64
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		ops = append(ops, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/connected":
+			io.WriteString(w, `{"connected":true}`)
+		case "/servertime":
+			json.NewEncoder(w).Encode(map[string]int64{"serverTime": time.Now().UnixMilli()})
+		case "/mode":
+			var body struct {
+				Mode int `json:"mode"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastMode = body.Mode
+			mu.Unlock()
+			io.WriteString(w, `{"result":0}`)
+		case "/hdsp/xpt":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastXPT = body
+			mu.Unlock()
+			io.WriteString(w, `{"result":0}`)
+		case "/upload":
+			io.WriteString(w, `{"url":"https://scripts01.handyfeeling.com/temp/pattern.csv"}`)
+		case "/hssp/setup":
+			io.WriteString(w, `{"result":1}`)
+		case "/hssp/play":
+			var body map[string]int64
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastPlay = body
+			mu.Unlock()
+			io.WriteString(w, `{"result":0}`)
+		default:
+			io.WriteString(w, `{"result":0}`)
+		}
+	}))
+	defer ts.Close()
+
+	c := New()
+	c.base = ts.URL
+	c.upload = ts.URL + "/upload"
+	defer c.Close()
+
+	if err := c.Move(50, 500); err == nil {
+		t.Fatal("expected disconnected error from Move")
+	}
+	if err := c.Connect("private-test-key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Move(50, 49); err == nil {
+		t.Fatal("expected min duration error for 49ms")
+	}
+	if err := c.Move(55, 5000); err == nil {
+		t.Fatal("expected min speed error for 50->55 in 5000ms (< 5 mm/s)")
+	}
+	if err := c.RunPattern([]script.Action{{At: 0, Pos: 0}, {At: 50, Pos: 60}}); err == nil {
+		t.Fatal("expected overspeed error in RunPattern (> 1200 mm/s)")
+	}
+	if err := c.RunPattern([]script.Action{{At: 0, Pos: 0}, {At: 5000, Pos: 10}}); err == nil {
+		t.Fatal("expected min speed error in RunPattern (< 5 mm/s)")
+	}
+	if err := c.RunPattern([]script.Action{{At: 0, Pos: 40}, {At: 49, Pos: 50}}); err == nil {
+		t.Fatal("expected min interval error in RunPattern (< 50ms)")
+	}
+	c.prepared = "stale-hash"
+	if err := c.Move(75, 400); err != nil {
+		t.Fatal(err)
+	}
+	if c.prepared != "" {
+		t.Fatal("Move must clear prepared HSSP hash")
+	}
+	mu.Lock()
+	if lastMode != 2 || lastXPT["position"] != float64(75) || lastXPT["duration"] != float64(400) || lastXPT["stopOnTarget"] != true {
+		t.Fatalf("unexpected HDSP move payload: mode=%d xpt=%v", lastMode, lastXPT)
+	}
+	mu.Unlock()
+
+	if err := c.RunPattern([]script.Action{{At: 0, Pos: 0}, {At: 500, Pos: 100}, {At: 1000, Pos: 0}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if lastMode != 1 || lastPlay["startTime"] != 0 {
+		t.Fatalf("unexpected pattern play payload: mode=%d play=%v", lastMode, lastPlay)
+	}
+	joined := strings.Join(ops, ",")
+	for _, want := range []string{"/upload", "/hssp/setup", "/hssp/play"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected call %s in %s", want, joined)
+		}
+	}
+}

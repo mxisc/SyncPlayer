@@ -28,7 +28,6 @@
 .file-label{font-size:10px;color:#7d92a8}
 .file-name{white-space:normal;overflow-wrap:anywhere;font-size:11px;line-height:1.5}
 .library-panel .file-content{gap:3px}
-.library-panel .play-button{display:none}
 .device-name{font-size:13px;overflow-wrap:anywhere}
 .field{font-size:11px;gap:6px}
 .field input,.field select{font-size:12px;background:var(--dream-inset);border-color:var(--dream-border);min-width:0;width:100%}
@@ -80,7 +79,18 @@
 .app-shell .idle-open{background:var(--dream-field);border-color:var(--dream-border);border-radius:8px;color:var(--dream-theme)}
 .app-shell.playback-fullscreen .view-panel{border:0;border-radius:0;box-shadow:none}
 .app-shell.playback-fullscreen{border-top:0}
-.endpoint-tests>button{flex:1;min-width:0}
+.address-block{display:flex;flex-direction:column;gap:6px}
+.field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--dream-muted)}
+.address-row{display:flex;align-items:center;gap:6px}
+.address-row input{flex:1;min-width:0;font-size:12px;padding:7px 9px;background:var(--dream-inset);border-color:var(--dream-border);border-radius:4px}
+.copy-inline{flex-shrink:0;padding:7px 10px;font-size:12px}
+.app-shell .subtle-btn{padding:2px 7px;font-size:11px;color:var(--dream-muted);background:transparent;border:1px solid transparent;border-radius:4px}
+.app-shell .subtle-btn:hover:not(:disabled),.app-shell .subtle-btn.active{background:var(--dream-selected);border-color:var(--dream-focus);color:var(--dream-theme)}
+.inline-field{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--dream-muted)}
+.inline-field select{padding:6px 28px 6px 10px;font-size:12px;background:var(--dream-inset);border-color:var(--dream-border);border-radius:4px}
+.offset-input{display:flex;align-items:center;gap:6px}
+.offset-input input{width:88px;padding:6px 8px;text-align:right;font-size:12px;background:var(--dream-inset);border-color:var(--dream-border);border-radius:4px}
+.offset-input small{font-size:11px;color:var(--dream-muted)}
 .playback-fullscreen .player-surface{position:relative;flex:1;min-height:0}
 .playback-fullscreen .player-surface .video-stage{flex:1;width:100%;height:100%;min-height:0}
 .playback-fullscreen .player-surface .playback-controls{position:absolute;left:0;right:0;bottom:0;z-index:10;min-height:64px;box-sizing:border-box;background:var(--dream-panel)}

@@ -17,19 +17,24 @@ var file *os.File
 var directory, prefix string
 var part int
 var size int64
-var localURL = regexp.MustCompile(`http://127\.0\.0\.1:\d+/[^\s"<>]+`)
+var lastSync time.Time
+var localURL = regexp.MustCompile(`https?://(?:127\.0\.0\.1|localhost|\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9.-]+)(?::\d+)?/[0-9a-f]{48}/[^\s"<>]+|http://(?:127\.0\.0\.1|localhost):\d+/[^\s"<>]+`)
 
 func Init() error {
 	exe, e := os.Executable()
 	if e != nil {
 		return e
 	}
+	mu.Lock()
 	directory = filepath.Join(filepath.Dir(exe), "logs")
 	if e = os.MkdirAll(directory, 0700); e != nil {
+		mu.Unlock()
 		return e
 	}
+	part = 0
 	prefix = time.Now().Format("20060102-150405") + fmt.Sprintf("-%d", os.Getpid())
-	if e = rotate(); e != nil {
+	if e = rotateLocked(); e != nil {
+		mu.Unlock()
 		return e
 	}
 	crash, e := os.OpenFile(filepath.Join(directory, prefix+"-crash.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
@@ -37,25 +42,29 @@ func Init() error {
 		debug.SetCrashOutput(crash, debug.CrashOptions{})
 		crash.Close()
 	}
+	lastSync = time.Now()
+	mu.Unlock()
 	log.SetOutput(&standardWriter{})
 	log.SetFlags(0)
 	Event("app.start", map[string]any{"pid": os.Getpid(), "build": "diagnostics-v1"})
 	return nil
 }
-func rotate() error {
+func rotateLocked() error {
+	nextPart := part + 1
+	name := fmt.Sprintf("%s-%03d.jsonl", prefix, nextPart)
+	nextFile, e := os.OpenFile(filepath.Join(directory, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if e != nil {
+		return e
+	}
 	if file != nil {
-		file.Sync()
-		file.Close()
+		_ = file.Sync()
+		_ = file.Close()
 	}
-	part++
+	file = nextFile
+	part = nextPart
 	size = 0
-	name := fmt.Sprintf("%s-%03d.jsonl", prefix, part)
-	var e error
-	file, e = os.OpenFile(filepath.Join(directory, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if e == nil {
-		os.WriteFile(filepath.Join(directory, "latest.txt"), []byte(name), 0600)
-	}
-	return e
+	_ = os.WriteFile(filepath.Join(directory, "latest.txt"), []byte(name), 0600)
+	return nil
 }
 func Event(event string, fields map[string]any) {
 	mu.Lock()
@@ -63,8 +72,11 @@ func Event(event string, fields map[string]any) {
 	if file == nil {
 		return
 	}
-	record := map[string]any{"time": time.Now().Format(time.RFC3339Nano), "event": event}
+	record := make(map[string]any, len(fields)+2)
 	for k, v := range fields {
+		if k == "time" || k == "event" {
+			continue
+		}
 		if e, ok := v.(error); ok {
 			if e != nil {
 				v = e.Error()
@@ -77,6 +89,8 @@ func Event(event string, fields map[string]any) {
 		}
 		record[k] = v
 	}
+	record["time"] = time.Now().Format(time.RFC3339Nano)
+	record["event"] = event
 	data, e := json.Marshal(record)
 	if e != nil {
 		return
@@ -85,15 +99,14 @@ func Event(event string, fields map[string]any) {
 	data = localURL.ReplaceAll(data, []byte("[local-media]"))
 	data = append(data, '\n')
 	if size+int64(len(data)) > 5*1024*1024 {
-		if rotate() != nil {
-			return
-		}
+		_ = rotateLocked()
 	}
 	n, _ := file.Write(data)
 	size += int64(n)
-	// Keep the last recorded operation on disk even if native code terminates
-	// the process before Go shutdown handlers can run.
-	file.Sync()
+	if time.Since(lastSync) >= 2*time.Second {
+		_ = file.Sync()
+		lastSync = time.Now()
+	}
 }
 func Close() {
 	Event("app.exit", nil)

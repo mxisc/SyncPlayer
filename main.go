@@ -7,6 +7,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	"log"
+	"os"
 	"syncplayer/internal/diagnostics"
 )
 
@@ -14,6 +15,9 @@ import (
 var assets embed.FS
 
 func main() {
+	if forwardToRunningInstance(singleInstanceID, os.Args[1:]) {
+		return
+	}
 	if e := diagnostics.Init(); e != nil {
 		showStartupError(e)
 		return
@@ -25,8 +29,24 @@ func main() {
 		showStartupError(e)
 		return
 	}
+	wd, _ := os.Getwd()
+	app.SetInitialLaunchArgs(os.Args[1:], wd)
 	defer app.media.Close()
-	if e := wails.Run(&options.App{Title: "SyncPlayer", Width: 1360, Height: 860, MinWidth: 850, MinHeight: 650, AssetServer: &assetserver.Options{Assets: assets}, OnStartup: app.startup, OnShutdown: app.shutdown, Bind: []interface{}{app}, Windows: &windows.Options{
+	if e := wails.Run(&options.App{
+		Title:       "SyncPlayer",
+		Width:       1360,
+		Height:      860,
+		MinWidth:    850,
+		MinHeight:   650,
+		AssetServer: &assetserver.Options{Assets: assets},
+		OnStartup:   app.startup,
+		OnShutdown:  app.shutdown,
+		Bind:        []interface{}{app},
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId:               singleInstanceID,
+			OnSecondInstanceLaunch: app.onSecondInstance,
+		},
+		Windows: &windows.Options{
 		Theme: windows.Dark,
 		CustomTheme: &windows.ThemeSettings{
 			DarkModeTitleBar:          0x232323,

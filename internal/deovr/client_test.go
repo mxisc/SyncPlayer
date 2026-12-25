@@ -88,3 +88,49 @@ func TestEmptyPacketIsOnlyHeartbeat(t *testing.T) {
 		t.Fatal("explicit empty path failed to close video")
 	}
 }
+
+func TestHereSphereResourceAndIdentifier(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	c := New(nil)
+	c.conn = left
+	c.state.Connected = true
+
+	res := "http://192.168.60.2:8787/file/a/clip.mp4"
+	ident := "http://192.168.60.2:8787/heresphere/item/a"
+	path := "/clip.mp4"
+	dur := 120.0
+	pos := 12.5
+	rate := 1.0
+	playing := 0
+
+	c.update(left, &packet{
+		Path:       &path,
+		Resource:   &res,
+		Identifier: &ident,
+		Duration:   &dur,
+		Time:       &pos,
+		Rate:       &rate,
+		Status:     &playing,
+	})
+	s := c.Snapshot()
+	if !s.Loaded || s.Paused || s.Name != "clip.mp4" {
+		t.Fatalf("unexpected state: %+v", s)
+	}
+	if got := c.ReportedPath(s.Source); got != res {
+		t.Fatalf("ReportedPath = %q, want %q", got, res)
+	}
+
+	c.update(left, &packet{
+		Identifier: &ident,
+		Duration:   &dur,
+		Time:       &pos,
+		Rate:       &rate,
+		Status:     &playing,
+	})
+	s2 := c.Snapshot()
+	if got := c.ReportedPath(s2.Source); got != ident {
+		t.Fatalf("fallback ReportedPath = %q, want %q", got, ident)
+	}
+}

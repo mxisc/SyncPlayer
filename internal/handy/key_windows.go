@@ -25,6 +25,7 @@ func SaveKey(path string, data []byte) error {
 		return errors.New("Handy key保存失败")
 	}
 	if os.Rename(path+".tmp", path) != nil {
+		_ = os.Remove(path + ".tmp")
 		return errors.New("Handy key保存失败")
 	}
 	return nil
@@ -36,7 +37,7 @@ func LoadKey(path string) ([]byte, error) {
 	}
 	input := windows.DataBlob{Size: uint32(len(data)), Data: &data[0]}
 	var output windows.DataBlob
-	if windows.CryptUnprotectData(&input, nil, nil, 0, nil, 0, &output) != nil {
+	if windows.CryptUnprotectData(&input, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &output) != nil {
 		return nil, errors.New("Handy key无法解密")
 	}
 	defer windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(output.Data))))

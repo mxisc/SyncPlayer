@@ -31,11 +31,30 @@ type State struct {
 	SyncEnabled bool    `json:"sync_enabled"`
 }
 type packet struct {
-	Path     *string  `json:"path"`
-	Duration *float64 `json:"duration"`
-	Time     *float64 `json:"currentTime"`
-	Rate     *float64 `json:"playbackSpeed"`
-	Status   *int     `json:"playerState"`
+	Path       *string  `json:"path"`
+	Resource   *string  `json:"resource"`
+	Identifier *string  `json:"identifier"`
+	Duration   *float64 `json:"duration"`
+	Time       *float64 `json:"currentTime"`
+	Rate       *float64 `json:"playbackSpeed"`
+	Status     *int     `json:"playerState"`
+}
+
+func reportedPacketPath(data *packet) (string, bool) {
+	if data == nil {
+		return "", false
+	}
+	for _, candidate := range []*string{data.Resource, data.Identifier, data.Path} {
+		if candidate != nil {
+			if trimmed := strings.TrimSpace(*candidate); trimmed != "" {
+				return trimmed, true
+			}
+		}
+	}
+	if data.Resource != nil || data.Identifier != nil || data.Path != nil {
+		return "", true
+	}
+	return "", false
 }
 type Client struct {
 	mu             sync.Mutex
@@ -144,9 +163,9 @@ func (c *Client) disconnect(message string) {
 	if conn != nil {
 		conn.Close()
 		diagnostics.Event("deovr.disconnected", map[string]any{"reason": message})
-	}
-	if c.onStop != nil {
-		c.onStop("disconnect")
+		if c.onStop != nil {
+			c.onStop("disconnect")
+		}
 	}
 }
 func (c *Client) fail(conn net.Conn, reason string) {
@@ -194,10 +213,14 @@ func (c *Client) Send(value any) error {
 	}
 	c.mu.Lock()
 	conn := c.conn
-	c.mu.Unlock()
 	if conn == nil {
+		c.target = nil
+		c.desired = nil
+		c.pending = false
+		c.mu.Unlock()
 		return errors.New("DeoVR 未连接")
 	}
+	c.mu.Unlock()
 	if e = c.sendTo(conn, data); e != nil {
 		c.fail(conn, "DeoVR 指令发送失败")
 		return errors.New("DeoVR 指令发送失败")
@@ -251,7 +274,7 @@ func (c *Client) read(conn net.Conn) {
 			return
 		}
 		var data packet
-		if json.Unmarshal(body, &data) != nil || !valid(data.Time) || !valid(data.Duration) || !valid(data.Rate) || (data.Status != nil && *data.Status != 0 && *data.Status != 1) {
+		if json.Unmarshal(body, &data) != nil || !valid(data.Time) || !valid(data.Duration) || !valid(data.Rate) || (data.Status != nil && (*data.Status < 0 || *data.Status > 2)) {
 			c.fail(conn, "DeoVR 播放数据无效")
 			return
 		}
@@ -266,11 +289,13 @@ func (c *Client) update(conn net.Conn, data *packet) {
 		return
 	}
 	c.lastPacket = now
-	c.mu.Unlock()
 	// Official zero-length packets are keepalives, not a video-close event.
 	if data == nil {
+		c.stamp = now
+		c.mu.Unlock()
 		return
 	}
+	c.mu.Unlock()
 	reason := ""
 	c.mu.Lock()
 	if c.conn != conn {
@@ -282,7 +307,8 @@ func (c *Client) update(conn net.Conn, data *packet) {
 	if !c.stamp.IsZero() && !c.state.Paused {
 		expected += now.Sub(c.stamp).Seconds() * c.state.Rate
 	}
-	if data == nil || (data.Path != nil && *data.Path == "") {
+	nextPath, hasPath := reportedPacketPath(data)
+	if hasPath && nextPath == "" {
 		if c.state.Loaded {
 			reason = "video.changed"
 		}
@@ -294,10 +320,19 @@ func (c *Client) update(conn net.Conn, data *packet) {
 		c.state.Time = 0
 		c.state.Duration = 0
 		c.state.Message = "DeoVR 中尚未打开视频"
+		c.target = nil
+		c.desired = nil
+		c.pending = false
 	} else {
-		if data.Path != nil && *data.Path != c.path {
-			c.path = *data.Path
-			c.state.Name = filepath.Base(strings.ReplaceAll(c.path, "\\", "/"))
+		if hasPath && nextPath != c.path {
+			c.path = nextPath
+			displayPath := nextPath
+			if data.Path != nil {
+				if p := strings.TrimSpace(*data.Path); p != "" {
+					displayPath = p
+				}
+			}
+			c.state.Name = filepath.Base(strings.ReplaceAll(displayPath, "\\", "/"))
 			if c.path == c.loadPath {
 				c.state.Name = c.loadName
 			}
@@ -305,7 +340,11 @@ func (c *Client) update(conn net.Conn, data *packet) {
 			c.state.Source = fmt.Sprintf("deovr-%x", hash[:8])
 			c.state.Time = 0
 			c.state.Duration = 0
+			c.state.Rate = 1
 			c.state.Paused = true
+			c.target = nil
+			c.desired = nil
+			c.pending = false
 			reason = "video.changed"
 		}
 		if data.Time != nil {
@@ -340,22 +379,16 @@ func (c *Client) update(conn net.Conn, data *packet) {
 			reason = "pause"
 		}
 	}
-	if data == nil || data.Time != nil {
+	if data.Time != nil {
 		c.stamp = now
 	}
-	if data == nil {
+	if c.target != nil && data.Time != nil && math.Abs(*data.Time-*c.target) < 0.5 {
 		c.target = nil
-		c.desired = nil
-		c.pending = false
-	} else {
-		if c.target != nil && data.Time != nil && math.Abs(*data.Time-*c.target) < 0.5 {
-			c.target = nil
-		}
-		if c.desired != nil && data.Status != nil && *data.Status == *c.desired {
-			c.desired = nil
-		}
-		c.pending = c.target != nil || c.desired != nil
 	}
+	if c.desired != nil && data.Status != nil && *data.Status == *c.desired {
+		c.desired = nil
+	}
+	c.pending = c.target != nil || c.desired != nil
 	snapshot := c.state
 	if data != nil && now.Sub(c.lastDiagnostic) >= 5*time.Second {
 		c.lastDiagnostic = now
@@ -413,6 +446,9 @@ func (c *Client) Pause(paused bool) error {
 	return c.await()
 }
 func (c *Client) Seek(seconds float64) error {
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
+		return errors.New("跳转时间无效")
+	}
 	s := c.Snapshot()
 	if s.Duration > 0 {
 		seconds = math.Min(seconds, math.Max(0, s.Duration-0.05))
@@ -461,6 +497,11 @@ func (c *Client) await() error {
 				return nil
 			}
 		case <-timeout.C:
+			c.mu.Lock()
+			c.target = nil
+			c.desired = nil
+			c.pending = false
+			c.mu.Unlock()
 			return errors.New("DeoVR 尚未确认操作，请在头显中检查")
 		}
 	}

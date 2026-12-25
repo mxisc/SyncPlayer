@@ -3,6 +3,7 @@ package device
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"syncplayer/internal/diagnostics"
@@ -151,6 +152,8 @@ func (c *Controller) connectHandy(s bluetooth.DeviceService) error {
 	c.handySeq = 0
 	c.handyTarget = 0.5
 	c.handyFrom = 0.5
+	c.handyDuration = 0
+	c.handyLastMoveLog = time.Time{}
 	c.handyReplies = make(chan []byte, 16)
 	chars, e := s.DiscoverCharacteristics(nil)
 	if e != nil {
@@ -185,14 +188,19 @@ func (c *Controller) connectHandy(s bluetooth.DeviceService) error {
 		if e := c.handyWrite(c.handyPacket(710, nil)); e != nil {
 			return e
 		}
-		select {
-		case reply := <-c.handyReplies:
-			if e := checkHandyReply(reply, c.handySeq); e != nil {
-				return e
+		deadline := time.NewTimer(4 * time.Second)
+		defer deadline.Stop()
+		for {
+			select {
+			case reply := <-c.handyReplies:
+				if e := checkHandyReply(reply, c.handySeq); e == nil {
+					goto connectedV4
+				}
+			case <-deadline.C:
+				return errors.New("Handy 蓝牙握手超时")
 			}
-		case <-time.After(4 * time.Second):
-			return errors.New("Handy 蓝牙握手超时")
 		}
+	connectedV4:
 	} else if session != nil {
 		if _, e := session.Write(pb(10, pb(20, nil))); e != nil {
 			return e
@@ -212,6 +220,14 @@ func (c *Controller) connectHandy(s bluetooth.DeviceService) error {
 	return nil
 }
 func (c *Controller) handyKeepalive() error {
+	for {
+		select {
+		case <-c.handyReplies:
+		default:
+			goto cleared
+		}
+	}
+cleared:
 	field := 102
 	if c.handyV4 {
 		field = 710
@@ -227,18 +243,19 @@ func (c *Controller) handyPosition() float64 {
 	return c.handyFrom + (c.handyTarget-c.handyFrom)*f
 }
 
-func handyV4PositionPayload(pos float32, ms uint64, hold bool) []byte {
-	// Moving segments avoid the firmware's asymmetric stop-on-target behavior.
-	// Stationary targets need stop-on-target; explicit pause uses RPC 746.
+func handyV4PositionPayload(pos float32, ms uint64, stopOnTarget bool) []byte {
+	// Fast continuous segments keep stop-on-target disabled (0) to avoid FW4's
+	// asymmetric deceleration; holds and slow/long segments enable it (1) to
+	// prevent coasting overshoot. Explicit pause uses RPC 746.
 	stop := uint64(0)
-	if hold {
+	if stopOnTarget {
 		stop = 1
 	}
 	return append(append(pf(1, pos), pv(2, ms)...), pv(3, stop)...)
 }
 
-func (c *Controller) handyMove(pos float64, duration time.Duration, hold bool) error {
-	if duration <= 0 || duration > time.Second || math.IsNaN(pos) || math.IsInf(pos, 0) {
+func (c *Controller) handyMove(pos float64, duration time.Duration, stopOnTarget bool) error {
+	if duration <= 0 || duration > script.MaxSegmentDuration || math.IsNaN(pos) || math.IsInf(pos, 0) {
 		return errors.New("Handy 位置参数无效")
 	}
 	if c.handyV4 {
@@ -272,7 +289,7 @@ drained:
 	ms := uint64(max(1, duration.Milliseconds()))
 	var packet []byte
 	if c.handyV4 {
-		packet = c.handyPacket(744, handyV4PositionPayload(float32(pos), ms, hold))
+		packet = c.handyPacket(744, handyV4PositionPayload(float32(pos), ms, stopOnTarget))
 	} else {
 		vector := append(pv(2, ms), pd(3, pos)...)
 		packet = c.handyPacket(403, pb(3, vector))
@@ -315,20 +332,25 @@ func (c *Controller) FollowScript(actions []script.Action, ms int64, rate float6
 		}
 		now := time.Now()
 		c.last = now
-		c.active = true
-		if c.handyClock != nil && c.handyClock.Matches(actions, ms, rate, now) {
+		c.testUntil = time.Time{}
+		if c.handyClock != nil && !c.handyDraining && c.handyClock.Matches(actions, ms, rate, now) {
+			c.active = true
 			return nil
 		}
-		if c.handyClock != nil && len(c.handyClock.Actions) == len(actions) && &c.handyClock.Actions[0] == &actions[0] {
-			// Correct future scheduling without cancelling an issued move or hold.
+		if c.handyClock != nil && !c.handyDraining && c.handyClock.Hold && c.handyClock.Rate == rate && len(c.handyClock.Actions) == len(actions) && &c.handyClock.Actions[0] == &actions[0] && ms >= c.handyClock.MS && now.Before(c.handyNext) {
+			// Correct future scheduling without cancelling an issued hold.
 			c.handyClock.MS = ms
 			c.handyClock.Rate = rate
 			c.handyClock.Anchor = now
+			c.active = true
 			return nil
 		}
+		c.handyDraining = false
 		if e := c.handyStop(); e != nil {
+			c.release(false, "Handy 蓝牙写入失败，已断开")
 			return e
 		}
+		c.active = true
 		c.handyClock = &script.MotionClock{Actions: actions, MS: ms, Rate: rate, Anchor: now}
 		diagnostics.Event("device.handy.schedule", map[string]any{"points": len(actions), "time_ms": ms, "rate": rate})
 		if e := c.advanceHandyScript(); e != nil {
@@ -347,11 +369,22 @@ func (c *Controller) advanceHandyScript() error {
 	if !ok {
 		return c.stopStroke()
 	}
-	if e := c.handyMove(pos, duration, c.handyClock.Hold); e != nil {
+	writeStart := time.Now()
+	if e := c.handyMove(pos, duration, c.handyClock.StopOnTarget); e != nil {
 		return e
 	}
+	writeMS := time.Since(writeStart).Milliseconds()
 	if c.handyClock.Hold {
 		diagnostics.Event("device.handy.hold", map[string]any{"position": pos * 100, "arrival_ms": duration.Milliseconds(), "hold_remaining_ms": time.Until(deadline).Milliseconds()})
+	} else if duration >= 250*time.Millisecond || c.handyLastMoveLog.IsZero() || time.Since(c.handyLastMoveLog) >= 250*time.Millisecond {
+		c.handyLastMoveLog = time.Now()
+		diagnostics.Event("device.handy.move", map[string]any{
+			"position":       math.Round(pos*1000) / 10,
+			"duration_ms":    duration.Milliseconds(),
+			"stop_on_target": c.handyClock.StopOnTarget,
+			"write_ms":       writeMS,
+			"v4":             c.handyV4,
+		})
 	}
 	c.handyNext = deadline
 	return nil
@@ -387,6 +420,142 @@ func (c *Controller) TestHandyPosition(position int) error {
 		c.last = time.Now()
 		c.testUntil = c.last.Add(time.Second)
 		diagnostics.Event("device.handy.endpoint_test", map[string]any{"position": position})
+		return nil
+	})
+}
+
+// Aligned with the user's Handy 2 Pro custom profile:
+// 125mm rail with 10mm end buffer on each side => 105mm effective stroke,
+// Min speed = 5 mm/s, Max speed = 1200 mm/s, min segment 50ms (<= 10Hz).
+const (
+	HandyEffectiveStrokeMM float64 = 105
+	MinHandySegmentMS      int64   = 50
+	MaxHandyDurationMS     int64   = 10000
+	MinHandySpeedMMS       float64 = 5
+	MaxHandySpeedMMS       float64 = 1200
+)
+
+func checkHandySegmentSpeed(deltaPct float64, durationMS int64) error {
+	distMM := math.Abs(deltaPct) * HandyEffectiveStrokeMM / 100
+	if distMM == 0 {
+		return nil
+	}
+	speedMMS := distMM * 1000 / float64(durationMS)
+	if speedMMS > MaxHandySpeedMMS {
+		minMS := int64(math.Ceil(distMM * 1000 / MaxHandySpeedMMS))
+		return fmt.Errorf("速度上限保护：移动速度 %.0f mm/s 超过上限 %.0f mm/s（按 105mm 有效行程，该段至少需要 %dms）", speedMMS, MaxHandySpeedMMS, minMS)
+	}
+	if speedMMS < MinHandySpeedMMS {
+		maxMS := int64(math.Floor(distMM * 1000 / MinHandySpeedMMS))
+		return fmt.Errorf("速度下限保护：移动速度 %.1f mm/s 低于最低速 %.0f mm/s（该段最长 %dms，否则会提前到达并停顿）", speedMMS, MinHandySpeedMMS, maxMS)
+	}
+	return nil
+}
+
+func ValidatePattern(actions []script.Action) error {
+	if len(actions) < 2 || len(actions) > 500 {
+		return errors.New("动作序列点数必须在 2 到 500 之间")
+	}
+	if actions[0].At < 0 {
+		return errors.New("动作序列时间不能为负数")
+	}
+	if actions[0].At > 0 && actions[0].At < MinHandySegmentMS {
+		return fmt.Errorf("频率上限保护：首段动作耗时不能小于 %dms（最高 10Hz）", MinHandySegmentMS)
+	}
+	for i, a := range actions {
+		if a.Pos < 0 || a.Pos > 100 {
+			return errors.New("动作序列位置必须在 0 到 100 之间")
+		}
+		if i > 0 {
+			dt := a.At - actions[i-1].At
+			if dt <= 0 {
+				return errors.New("动作序列时间必须严格递增")
+			}
+			if dt < MinHandySegmentMS {
+				return fmt.Errorf("频率上限保护：第 %d 段间隔 %dms 低于下限 %dms（最高往返 10Hz）", i, dt, MinHandySegmentMS)
+			}
+			if dt > MaxHandyDurationMS {
+				return fmt.Errorf("单段时长超限：第 %d 段耗时 %dms 超过上限 %dms", i, dt, MaxHandyDurationMS)
+			}
+			if err := checkHandySegmentSpeed(float64(a.Pos-actions[i-1].Pos), dt); err != nil {
+				return fmt.Errorf("第 %d 段%w", i, err)
+			}
+		}
+	}
+	lastAt := actions[len(actions)-1].At
+	if lastAt <= 0 || lastAt > 60000 {
+		return errors.New("动作序列总时长必须在 1ms 到 60000ms 之间")
+	}
+	return nil
+}
+
+func (c *Controller) HandyPositionPct() float64 {
+	pos := 50.0
+	_ = c.call(func() error {
+		if c.handy {
+			pos = c.handyPosition() * 100
+		}
+		return nil
+	})
+	return pos
+}
+
+func (c *Controller) MoveHandy(position float64, durationMS int64) error {
+	if math.IsNaN(position) || math.IsInf(position, 0) || position < 0 || position > 100 {
+		return errors.New("目标位置必须在 0 到 100 之间")
+	}
+	if durationMS < MinHandySegmentMS || durationMS > MaxHandyDurationMS {
+		return fmt.Errorf("频率保护：移动耗时必须在 %d 到 %d 毫秒之间", MinHandySegmentMS, MaxHandyDurationMS)
+	}
+	duration := time.Duration(durationMS) * time.Millisecond
+	return c.call(func() error {
+		if !c.handy || c.dev == nil {
+			return errors.New("请先连接 Handy 蓝牙")
+		}
+		curPct := c.handyPosition() * 100
+		if err := checkHandySegmentSpeed(position-curPct, durationMS); err != nil {
+			distMM := math.Abs(position-curPct) * HandyEffectiveStrokeMM / 100
+			diagnostics.Event("device.handy.safety_reject", map[string]any{"from": math.Round(curPct), "to": position, "duration_ms": durationMS, "speed_mm_s": math.Round(distMM * 1000 / float64(durationMS))})
+			return err
+		}
+		if e := c.stopStroke(); e != nil {
+			return e
+		}
+		if e := c.handyMove(position/100, duration, true); e != nil {
+			c.release(false, "Handy 蓝牙写入失败，已断开")
+			return e
+		}
+		c.active = true
+		c.last = time.Now()
+		c.testUntil = c.last.Add(duration + 250*time.Millisecond)
+		diagnostics.Event("device.handy.move_direct", map[string]any{"position": position, "duration_ms": durationMS})
+		return nil
+	})
+}
+
+func (c *Controller) RunHandyPattern(actions []script.Action) error {
+	if err := ValidatePattern(actions); err != nil {
+		return err
+	}
+	cloned := append([]script.Action(nil), actions...)
+	return c.call(func() error {
+		if !c.handy || c.dev == nil {
+			return errors.New("请先连接 Handy 蓝牙")
+		}
+		if e := c.stopStroke(); e != nil {
+			return e
+		}
+		now := time.Now()
+		c.active = true
+		c.last = now
+		c.testUntil = time.Time{}
+		c.handyDraining = true
+		c.handyClock = &script.MotionClock{Actions: cloned, MS: 0, Rate: 1, Anchor: now}
+		diagnostics.Event("device.handy.pattern", map[string]any{"points": len(cloned), "duration_ms": cloned[len(cloned)-1].At})
+		if e := c.advanceHandyScript(); e != nil {
+			c.release(false, "Handy 蓝牙写入失败，已断开")
+			return e
+		}
 		return nil
 	})
 }

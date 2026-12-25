@@ -45,6 +45,7 @@ type Controller struct {
 	handyClock             *script.MotionClock
 	handyNext              time.Time
 	handyDraining          bool
+	handyLastMoveLog       time.Time
 }
 
 type State struct {
@@ -132,7 +133,7 @@ func (c *Controller) loop() {
 			}
 			if !c.testUntil.IsZero() && !time.Now().Before(c.testUntil) {
 				diagnostics.Event("device.timed_test.end", nil)
-				if c.stopStroke() != nil {
+				if c.stopForMode(c.mode) != nil {
 					c.release(false, "测试停止失败，连接已断开")
 				}
 			} else if c.active && !c.handyDraining && (c.testUntil.IsZero() || c.cycleTimed) && time.Since(c.last) > 750*time.Millisecond {
@@ -315,6 +316,18 @@ func (c *Controller) setVibration(level int) error {
 }
 func (c *Controller) Vibration(level int) error {
 	return c.call(func() error {
+		if c.handy {
+			if level != 0 {
+				return errors.New("Handy 不支持震动通道")
+			}
+			return nil
+		}
+		if level < 0 || level > 10 {
+			return errors.New("震动档位无效")
+		}
+		if c.characteristic == nil {
+			return errors.New("设备未连接")
+		}
 		e := c.setVibration(level)
 		if e != nil {
 			c.release(false, "震动写入失败，连接已断开")
@@ -352,6 +365,8 @@ func (c *Controller) release(sendStop bool, message string) error {
 	c.handyDraining = false
 	c.handyClock = nil
 	c.handyNext = time.Time{}
+	c.handyDuration = 0
+	c.handyLastMoveLog = time.Time{}
 	c.active = false
 	c.on = false
 	c.vibrationLevel = 0
@@ -425,6 +440,12 @@ func (c *Controller) setLevel(level int, mode string, patterned bool) error {
 		if mode != "stroke" && mode != "vibration" {
 			return errors.New("未知模式")
 		}
+		if c.handy {
+			return errors.New("Handy 使用位置控制，不支持 FN010 档位指令")
+		}
+		if c.characteristic == nil {
+			return errors.New("设备未连接")
+		}
 		if level == 0 {
 			e := c.stopForMode(mode)
 			if e != nil {
@@ -436,7 +457,11 @@ func (c *Controller) setLevel(level int, mode string, patterned bool) error {
 		c.testUntil = time.Time{}
 		c.cycleTimed = false
 		if !c.active || c.level != level || c.mode != mode || c.patterned != patterned {
-			if e := c.stopForMode(mode); e != nil {
+			prevMode := c.mode
+			if prevMode == "" {
+				prevMode = mode
+			}
+			if e := c.stopForMode(prevMode); e != nil {
 				c.release(false, "蓝牙写入失败，连接已断开")
 				return e
 			}

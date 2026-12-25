@@ -110,8 +110,9 @@ func normalizeBase(raw string) (string, error) {
 		return "", errors.New("API 地址须为 HTTP 或 HTTPS 地址，不含 Key 或查询参数")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
+	hadCompletions := strings.HasSuffix(u.Path, "/chat/completions")
 	u.Path = strings.TrimSuffix(u.Path, "/chat/completions")
-	if u.Path == "" {
+	if u.Path == "" && !hadCompletions {
 		u.Path = "/v1"
 	}
 	u.RawPath = ""
@@ -127,20 +128,19 @@ func (s *aiStore) Save(profile AIProfile, key string) (AISettings, error) {
 	if !ok {
 		return AISettings{}, errors.New("未知 API 服务商")
 	}
-	base, err := normalizeBase(profile.BaseURL)
-	if err != nil {
-		return AISettings{}, err
-	}
 	if profile.Provider != "custom" {
 		for _, preset := range Providers() {
 			if preset.ID == profile.Provider {
-				base = preset.BaseURL
+				profile.BaseURL = preset.BaseURL
 				break
 			}
 		}
 	}
+	base, err := normalizeBase(profile.BaseURL)
+	if err != nil {
+		return AISettings{}, err
+	}
 	profile.BaseURL = base
-	profile.JSONMode = profile.Provider == "deepseek" || profile.Provider == "openai"
 	profile.Model = strings.TrimSpace(profile.Model)
 	profile.ModelSelected = profile.Model != ""
 	if len(profile.Model) > 256 {

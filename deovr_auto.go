@@ -18,6 +18,7 @@ func (a *App) stopDeoAuto() {
 	}
 }
 func (a *App) startDeoAuto() {
+	a.stopDeoAuto()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	a.mu.Lock()
@@ -38,8 +39,10 @@ func (a *App) startDeoAuto() {
 			}
 			state := a.deo.Snapshot()
 			if host == "" {
-				a.deo.Waiting("等待头显请求视频")
-			} else if !state.Connected || host != connectedHost {
+				if !state.Connected {
+					a.deo.Waiting("等待头显请求视频")
+				}
+			} else if !state.Connected || (mode == "local" && !a.deo.IsLocal()) || (connectedHost != "" && host != connectedHost) {
 				if state.Connected {
 					a.deo.Disconnect()
 				}
@@ -73,12 +76,21 @@ func (a *App) SetDeoConnectionMode(mode string) error {
 	if mode != "local" && mode != "remote" {
 		return errors.New("连接模式无效")
 	}
+	a.modeMu.Lock()
+	defer a.modeMu.Unlock()
+	a.mu.Lock()
+	prevMode := a.deoConnectionMode
+	vr := a.playbackMode == "deovr"
+	a.mu.Unlock()
 	a.stopDeoAuto()
 	a.Stop()
 	a.deo.Disconnect()
 	a.media.Close()
-	if mode == "remote" && a.isDeo() {
+	if mode == "remote" && vr {
 		if err := a.media.StartLAN(); err != nil {
+			if vr && prevMode == "local" {
+				a.startDeoAuto()
+			}
 			return err
 		}
 		a.refreshDeoCatalog()
@@ -86,7 +98,7 @@ func (a *App) SetDeoConnectionMode(mode string) error {
 	a.mu.Lock()
 	a.deoConnectionMode = mode
 	a.mu.Unlock()
-	if a.isDeo() {
+	if vr {
 		a.startDeoAuto()
 	}
 	return nil

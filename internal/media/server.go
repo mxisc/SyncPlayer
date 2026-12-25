@@ -30,6 +30,12 @@ type Server struct {
 	thumbnailGroup     singleflight.Group
 	thumbnailOnce      sync.Once
 	thumbnailSlots     chan struct{}
+	thumbCtx           context.Context
+	thumbCancel        context.CancelFunc
+	vrStore            *vrStore
+	visualGroup        singleflight.Group
+	visualOnce         sync.Once
+	visualSlots        chan struct{}
 	baseURL            string
 	token              string
 	lan                bool
@@ -39,12 +45,20 @@ type Server struct {
 	path               string
 }
 
+func (s *Server) SetVRStorePath(path string) {
+	store := newVRStore(path)
+	s.mu.Lock()
+	s.vrStore = store
+	s.mu.Unlock()
+}
+
 func New() (*Server, error) {
 	var secret [24]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return nil, err
 	}
-	s := &Server{token: hex.EncodeToString(secret[:]), catalog: map[string]CatalogEntry{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{token: hex.EncodeToString(secret[:]), catalog: map[string]CatalogEntry{}, thumbCtx: ctx, thumbCancel: cancel}
 
 	return s, nil
 }
@@ -58,6 +72,9 @@ func (s *Server) Close() error {
 	if s.metadataCancel != nil {
 		s.metadataCancel()
 		s.metadataCancel = nil
+	}
+	if s.thumbCancel != nil {
+		s.thumbCancel()
 	}
 	server := s.server
 	s.server = nil
@@ -94,6 +111,9 @@ func (s *Server) Select(path string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.server == nil {
+		return "", errors.New("媒体服务已关闭")
+	}
 	s.generation++
 	s.path = path
 	diagnostics.Event("video.file", map[string]any{"bytes": info.Size(), "extension": filepath.Ext(path), "generation": s.generation})
@@ -112,7 +132,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(agent) > 180 {
 		agent = agent[:180]
 	}
-	diagnostics.Event("media.request.begin", map[string]any{"route": route, "user_agent": agent, "method": r.Method, "range": r.Header.Get("Range")})
+	accept := strings.ReplaceAll(strings.ReplaceAll(r.Header.Get("Accept"), "\r", ""), "\n", "")
+	if len(accept) > 120 {
+		accept = accept[:120]
+	}
+	diagnostics.Event("media.request.begin", map[string]any{"route": route, "user_agent": agent, "method": r.Method, "range": r.Header.Get("Range"), "hs_ver": r.Header.Get("HereSphere-JSON-Version"), "accept": accept})
 	response := &responseLog{ResponseWriter: w}
 	w = response
 	defer func() {
@@ -189,10 +213,18 @@ func (s *Server) requestKind(path string) string {
 		return "catalog"
 	case strings.HasPrefix(route, "item/"):
 		return "detail"
+	case strings.HasPrefix(route, "subtitles/"):
+		return "subtitle"
 	case strings.HasPrefix(route, "file/"):
 		return "video"
 	case strings.HasPrefix(route, "thumbnail/"):
 		return "thumbnail"
+	case route == "heresphere" || route == "heresphere/" || route == "heresphere.json":
+		return "heresphere.catalog"
+	case strings.HasPrefix(route, "heresphere/item/"):
+		return "heresphere.detail"
+	case strings.HasPrefix(route, "heresphere/subtitles/"):
+		return "heresphere.subtitle"
 	default:
 		return "unknown"
 	}

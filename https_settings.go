@@ -11,6 +11,7 @@ import (
 )
 
 var httpsSettingsMu sync.Mutex
+var httpsEnsureMu sync.Mutex
 
 type HTTPSStatus struct {
 	ID       string `json:"id"`
@@ -74,8 +75,6 @@ func (a *App) RevealDeoHTTPSToken() (string, error) {
 }
 
 func (a *App) ConfigureDeoHTTPS(domain, id, token string, agree bool) error {
-	httpsSettingsMu.Lock()
-	defer httpsSettingsMu.Unlock()
 	if !agree {
 		return errors.New("请先同意证书服务条款")
 	}
@@ -83,12 +82,26 @@ func (a *App) ConfigureDeoHTTPS(domain, id, token string, agree bool) error {
 	if err != nil {
 		return errors.New("无法读取程序目录")
 	}
+	httpsSettingsMu.Lock()
 	m, err := lanhttps.Configure(dir, lanhttps.Settings{Domain: strings.TrimSpace(domain), ID: strings.TrimSpace(id), Token: strings.TrimSpace(token)})
+	httpsSettingsMu.Unlock()
 	if err != nil {
 		return errors.New("保存失败：请检查域名、DNSPod ID / Token、目录权限及 Windows 账户")
 	}
-	if err := m.Ensure(); err != nil {
+	httpsEnsureMu.Lock()
+	err = m.Ensure()
+	httpsEnsureMu.Unlock()
+	if err != nil {
 		return errors.New("证书申请失败：请检查 DNSPod Token 权限、域名托管及网络后重试；配置已在本地加密保存")
+	}
+	a.mu.Lock()
+	reloadLAN := a.playbackMode == "deovr" && a.deoConnectionMode == "remote"
+	a.mu.Unlock()
+	if reloadLAN {
+		_ = a.media.Close()
+		if err := a.media.StartLAN(); err == nil {
+			a.refreshDeoCatalog()
+		}
 	}
 	return nil
 }

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syncplayer/internal/diagnostics"
 	"syscall"
@@ -42,22 +44,49 @@ type Player struct {
 	state        State
 	done         chan struct{}
 	root         string
+	dataDir      string
 	subtitle     string
 	ui           chan func()
+	uiStop       chan struct{}
+	uiDone       chan struct{}
 	request      int
 	pending      chan string
 	subMu        sync.Mutex
+	extSubMu     sync.Mutex
+	seekGen      uint64
 }
 
-var user = syscall.NewLazyDLL("user32.dll")
-var findWindow = user.NewProc("FindWindowW")
-var createWindow = user.NewProc("CreateWindowExW")
-var setPosition = user.NewProc("SetWindowPos")
-var getRect = user.NewProc("GetClientRect")
+var (
+	user                    = windows.NewLazySystemDLL("user32.dll")
+	gdi32DLL                = windows.NewLazySystemDLL("gdi32.dll")
+	enumWindowsProc         = user.NewProc("EnumWindows")
+	getWindowTextWProc      = user.NewProc("GetWindowTextW")
+	isWindowVisibleProc     = user.NewProc("IsWindowVisible")
+	getWindowThreadPIDProc  = user.NewProc("GetWindowThreadProcessId")
+	createWindow            = user.NewProc("CreateWindowExW")
+	destroyWindowProc       = user.NewProc("DestroyWindow")
+	setPosition             = user.NewProc("SetWindowPos")
+	getRect                 = user.NewProc("GetClientRect")
+	showWindowProc          = user.NewProc("ShowWindow")
+	setWindowRgnProc        = user.NewProc("SetWindowRgn")
+	isChildProc             = user.NewProc("IsChild")
+	peekMessageProc         = user.NewProc("PeekMessageW")
+	translateMessageProc    = user.NewProc("TranslateMessage")
+	dispatchMessageProc     = user.NewProc("DispatchMessageW")
+	setCursorProc           = user.NewProc("SetCursor")
+	getCursorPosProc        = user.NewProc("GetCursorPos")
+	windowFromPointProc     = user.NewProc("WindowFromPoint")
+	getForegroundWindowProc = user.NewProc("GetForegroundWindow")
+	getAncestorProc         = user.NewProc("GetAncestor")
+	loadCursorWProc         = user.NewProc("LoadCursorW")
+	createRectRgnProc       = gdi32DLL.NewProc("CreateRectRgn")
+	deleteObjectProc        = gdi32DLL.NewProc("DeleteObject")
+)
 
-func New(root string) *Player {
-	p := &Player{root: root, state: State{Paused: true}, ui: make(chan func(), 16)}
+func New(root, dataDir string) *Player {
+	p := &Player{root: root, dataDir: dataDir, state: State{Paused: true}, ui: make(chan func(), 16), uiStop: make(chan struct{}), uiDone: make(chan struct{})}
 	go func() {
+		defer close(p.uiDone)
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var msg struct {
@@ -69,24 +98,23 @@ func New(root string) *Player {
 			X, Y    int32
 			Private uint32
 		}
-		peek := user.NewProc("PeekMessageW")
-		translate := user.NewProc("TranslateMessage")
-		dispatch := user.NewProc("DispatchMessageW")
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
+			case <-p.uiStop:
+				return
 			case job := <-p.ui:
 				job()
 			case <-ticker.C:
 			}
 			for {
-				ok, _, _ := peek.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
+				ok, _, _ := peekMessageProc.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
 				if ok == 0 {
 					break
 				}
-				translate.Call(uintptr(unsafe.Pointer(&msg)))
-				dispatch.Call(uintptr(unsafe.Pointer(&msg)))
+				translateMessageProc.Call(uintptr(unsafe.Pointer(&msg)))
+				dispatchMessageProc.Call(uintptr(unsafe.Pointer(&msg)))
 			}
 		}
 	}()
@@ -94,12 +122,17 @@ func New(root string) *Player {
 }
 func (p *Player) Layout(x, y, w, h, viewport, overlay float64) error {
 	result := make(chan error, 1)
-	p.ui <- func() { result <- p.layout(x, y, w, h, viewport, overlay) }
+	select {
+	case p.ui <- func() { result <- p.layout(x, y, w, h, viewport, overlay) }:
+	case <-p.uiDone:
+		return errors.New("播放器已关闭")
+	}
 	return <-result
 }
 func (p *Player) Visible(visible bool) {
 	done := make(chan struct{})
-	p.ui <- func() {
+	select {
+	case p.ui <- func() {
 		p.mu.Lock()
 		p.visible = visible
 		child := p.child
@@ -112,24 +145,49 @@ func (p *Player) Visible(visible bool) {
 				// stealing focus when returning from audio or the library dialog.
 				setPosition.Call(child, 0, 0, 0, 0, 0, 0x0010|0x0001|0x0002|0x0040)
 			}
-			user.NewProc("ShowWindow").Call(child, flag)
+			showWindowProc.Call(child, flag)
 		}
 		close(done)
+	}:
+	case <-p.uiDone:
+		return
 	}
 	<-done
 }
+func findOwnWindowByTitle(title string) uintptr {
+	targetPID := uint32(os.Getpid())
+	var fallback uintptr
+	var found uintptr
+	cb := syscall.NewCallback(func(hwnd, lparam uintptr) uintptr {
+		var pid uint32
+		getWindowThreadPIDProc.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		if pid != targetPID {
+			return 1
+		}
+		var buf [128]uint16
+		n, _, _ := getWindowTextWProc.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if syscall.UTF16ToString(buf[:n]) != title {
+			return 1
+		}
+		if vis, _, _ := isWindowVisibleProc.Call(hwnd); vis != 0 {
+			found = hwnd
+			return 0
+		}
+		if fallback == 0 {
+			fallback = hwnd
+		}
+		return 1
+	})
+	enumWindowsProc.Call(cb, 0)
+	if found != 0 {
+		return found
+	}
+	return fallback
+}
 func (p *Player) layout(x, y, w, h, viewport, overlay float64) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	title, _ := syscall.UTF16PtrFromString("SyncPlayer")
-	parent, _, _ := findWindow.Call(0, uintptr(unsafe.Pointer(title)))
+	parent := findOwnWindowByTitle("SyncPlayer")
 	if parent == 0 {
 		return errors.New("播放器窗口尚未就绪")
-	}
-	var pid uint32
-	user.NewProc("GetWindowThreadProcessId").Call(parent, uintptr(unsafe.Pointer(&pid)))
-	if pid != uint32(os.Getpid()) {
-		return errors.New("播放器窗口匹配失败")
 	}
 	var r struct{ Left, Top, Right, Bottom int32 }
 	getRect.Call(parent, uintptr(unsafe.Pointer(&r)))
@@ -137,37 +195,50 @@ func (p *Player) layout(x, y, w, h, viewport, overlay float64) error {
 	if viewport > 0 {
 		scale = float64(r.Right) / viewport
 	}
-	if p.child == 0 {
+	p.mu.Lock()
+	child := p.child
+	visible := p.visible
+	p.mu.Unlock()
+	if child == 0 {
 		class, _ := syscall.UTF16PtrFromString("STATIC")
 		// SS_BLACKRECT keeps the native surface dark before mpv renders a frame.
-		p.child, _, _ = createWindow.Call(0, uintptr(unsafe.Pointer(class)), 0, 0x40000000|0x02000000|0x00000004, 0, 0, 1, 1, parent, 0, 0, 0)
-		if p.child == 0 {
+		created, _, _ := createWindow.Call(0, uintptr(unsafe.Pointer(class)), 0, 0x40000000|0x02000000|0x00000004, 0, 0, 1, 1, parent, 0, 0, 0)
+		if created == 0 {
 			return errors.New("无法创建视频区域")
 		}
+		p.mu.Lock()
+		p.child = created
+		p.mu.Unlock()
 		if err := p.installCursorHandler(); err != nil {
+			destroyWindowProc.Call(created)
+			p.mu.Lock()
+			if p.child == created {
+				p.child = 0
+			}
+			p.mu.Unlock()
 			return err
 		}
+		child = created
 	}
 	flags := uintptr(0x0010) // Keep focus; HWND_TOP places video above the WebView.
-	if p.visible {
+	if visible {
 		flags |= 0x0040
 	}
-	setPosition.Call(p.child, 0, uintptr(int(x*scale)), uintptr(int(y*scale)), uintptr(int(w*scale)), uintptr(int(h*scale)), flags)
+	setPosition.Call(child, 0, uintptr(int(x*scale)), uintptr(int(y*scale)), uintptr(int(w*scale)), uintptr(int(h*scale)), flags)
 	// Keep the mpv viewport full-sized. Expose the WebView's opaque controls
 	// by clipping only the covered strip, rather than shrinking the video.
 	if overlay > 0 {
-		gdi := syscall.NewLazyDLL("gdi32.dll")
-		region, _, _ := gdi.NewProc("CreateRectRgn").Call(0, 0, uintptr(max(1, int(w*scale))), uintptr(max(0, int((h-math.Min(h, overlay))*scale))))
+		region, _, _ := createRectRgnProc.Call(0, 0, uintptr(max(1, int(w*scale))), uintptr(max(0, int((h-math.Min(h, overlay))*scale))))
 		if region == 0 {
 			return errors.New("无法设置播放控制区域")
 		}
-		ok, _, _ := user.NewProc("SetWindowRgn").Call(p.child, region, 1)
+		ok, _, _ := setWindowRgnProc.Call(child, region, 1)
 		if ok == 0 {
-			gdi.NewProc("DeleteObject").Call(region)
+			deleteObjectProc.Call(region)
 			return errors.New("无法更新播放控制区域")
 		}
 	} else {
-		user.NewProc("SetWindowRgn").Call(p.child, 0, 1)
+		setWindowRgnProc.Call(child, 0, 1)
 	}
 	return nil
 }
@@ -198,7 +269,7 @@ func (p *Player) ensure() error {
 		return errors.New("缺少 mpv 播放内核")
 	}
 	pipe := fmt.Sprintf(`\\.\pipe\syncplayer-mpv-%d-%d`, os.Getpid(), time.Now().UnixNano())
-	cmd := exec.Command(binary, "--no-config", "--idle=yes", "--keep-open=yes", "--force-window=yes", "--pause=yes", "--terminal=no", "--osc=no", "--osd-align-x=center", "--osd-align-y=center", "--cursor-autohide=no", "--input-default-bindings=no", "--input-vo-keyboard=no", "--hwdec=auto-safe", "--vo=gpu", "--gpu-api=d3d11", "--gpu-context=d3d11", fmt.Sprintf("--wid=%d", uint32(child)), "--input-ipc-server="+pipe)
+	cmd := exec.Command(binary, "--no-config", "--idle=yes", "--keep-open=yes", "--force-window=yes", "--pause=yes", "--terminal=no", "--osc=no", "--osd-align-x=center", "--osd-align-y=center", "--cursor-autohide=no", "--input-default-bindings=no", "--input-vo-keyboard=no", "--hwdec=auto-safe", "--vo=gpu", "--gpu-api=d3d11", "--gpu-context=d3d11", "--sub-auto=no", fmt.Sprintf("--wid=%d", uint32(child)), "--input-ipc-server="+pipe)
 	cmd.Args = append(cmd.Args, "--sub-font=Microsoft YaHei", "--sub-font-size=36", "--sub-color=#F1F4FA", "--sub-border-color=#101722", "--sub-border-size=1.5", "--sub-shadow-offset=1", "--sub-margin-y=36")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if e := cmd.Start(); e != nil {
@@ -234,6 +305,13 @@ func (p *Player) ensure() error {
 	go p.read(c)
 	for i, name := range []string{"time-pos", "duration", "pause", "seeking", "paused-for-cache", "idle-active", "eof-reached", "video-format", "hwdec-current", "width", "height"} {
 		if err = p.Command("observe_property", i+1, name); err != nil {
+			p.mu.Lock()
+			if p.conn == c {
+				p.conn = nil
+			}
+			p.mu.Unlock()
+			c.Close()
+			cmd.Process.Kill()
 			return err
 		}
 	}
@@ -241,22 +319,26 @@ func (p *Player) ensure() error {
 	return nil
 }
 func (p *Player) Command(args ...any) error {
+	if len(args) == 0 {
+		return errors.New("mpv 指令为空")
+	}
 	p.write.Lock()
 	defer p.write.Unlock()
 	p.mu.Lock()
 	c := p.conn
-	p.mu.Unlock()
 	if c == nil {
+		p.mu.Unlock()
 		return errors.New("mpv 未启动")
 	}
-	b, _ := json.Marshal(map[string]any{"command": args})
-	p.mu.Lock()
 	p.request++
 	id := p.request
 	reply := make(chan string, 1)
 	p.pending = reply
 	p.mu.Unlock()
-	b, _ = json.Marshal(map[string]any{"command": args, "request_id": id})
+	b, err := json.Marshal(map[string]any{"command": args, "request_id": id})
+	if err != nil {
+		return err
+	}
 	c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, e := c.Write(append(b, '\n'))
 	if e != nil {
@@ -279,10 +361,16 @@ func (p *Player) Load(path string) error {
 	}
 	p.mu.Lock()
 	p.state = State{Paused: true}
+	oldSub := p.subtitle
+	p.subtitle = ""
 	p.mu.Unlock()
+	if oldSub != "" {
+		_ = os.Remove(oldSub)
+	}
 	if e := p.Command("set_property", "pause", true); e != nil {
 		return e
 	}
+	_ = p.Command("osd-overlay", externalSubtitleOverlayID, "none", "")
 	return p.Command("loadfile", path, "replace")
 }
 func (p *Player) Snapshot() State { p.mu.Lock(); defer p.mu.Unlock(); return p.state }
@@ -298,7 +386,7 @@ func (p *Player) OwnsWindow(window uintptr) bool {
 	if window == child {
 		return true
 	}
-	inside, _, _ := user.NewProc("IsChild").Call(child, window)
+	inside, _, _ := isChildProc.Call(child, window)
 	return inside != 0
 }
 func (p *Player) Seek(seconds float64) error {
@@ -306,6 +394,10 @@ func (p *Player) Seek(seconds float64) error {
 	if s.Duration > 0 {
 		seconds = math.Min(seconds, math.Max(0, s.Duration-0.05))
 	}
+	p.mu.Lock()
+	p.seekGen++
+	gen := p.seekGen
+	p.mu.Unlock()
 	if err := p.Command("seek", seconds, "absolute+exact"); err != nil {
 		return err
 	}
@@ -316,11 +408,17 @@ func (p *Player) Seek(seconds float64) error {
 	for {
 		select {
 		case <-ticker.C:
-			s = p.Snapshot()
+			p.mu.Lock()
+			superseded := p.seekGen != gen
+			s = p.state
+			p.mu.Unlock()
+			if superseded {
+				return nil
+			}
 			if !s.Loaded {
 				return errors.New("视频播放通道已关闭")
 			}
-			if !s.Seeking && math.Abs(s.Time-seconds) < 0.5 {
+			if !s.Seeking && (math.Abs(s.Time-seconds) < 0.75 || (s.Ended && s.Duration > 0 && seconds >= s.Duration-1.0)) {
 				return nil
 			}
 		case <-timeout.C:
@@ -412,6 +510,81 @@ func (p *Player) read(c net.Conn) {
 	c.Close()
 	diagnostics.Event("mpv.disconnected", nil)
 }
+const externalSubtitleOverlayID = 42
+
+func assPositionTag(position string) (string, error) {
+	switch position {
+	case "top-left":
+		return `\an7\pos(40,32)`, nil
+	case "top-center":
+		return `\an8\pos(640,32)`, nil
+	case "top-right":
+		return `\an9\pos(1240,32)`, nil
+	case "middle-left":
+		return `\an4\pos(40,360)`, nil
+	case "center":
+		return `\an5\pos(640,360)`, nil
+	case "middle-right":
+		return `\an6\pos(1240,360)`, nil
+	case "bottom-left":
+		return `\an1\pos(40,688)`, nil
+	case "bottom-center", "":
+		return `\an2\pos(640,688)`, nil
+	case "bottom-right":
+		return `\an3\pos(1240,688)`, nil
+	default:
+		return "", errors.New("字幕位置无效")
+	}
+}
+
+func escapeASSText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "{", "｛")
+	s = strings.ReplaceAll(s, "}", "｝")
+	s = strings.ReplaceAll(s, `\`, "\\\u2060")
+	return strings.ReplaceAll(s, "\n", `\N`)
+}
+
+func buildExternalSubtitleASS(original, translation, position string) (string, error) {
+	orig := strings.TrimSpace(original)
+	trans := strings.TrimSpace(translation)
+	if orig == "" && trans == "" {
+		return "", nil
+	}
+	posTag, err := assPositionTag(position)
+	if err != nil {
+		return "", err
+	}
+	if orig != "" && trans != "" {
+		return fmt.Sprintf(`{%s\fnMicrosoft YaHei\fs28\1c&HCDB7A8&\3c&H221710&\bord1.5\shad1}%s\N{\fs38\b1\1c&HFAF4F1&\bord2}%s`, posTag, escapeASSText(orig), escapeASSText(trans)), nil
+	}
+	text := trans
+	if text == "" {
+		text = orig
+	}
+	return fmt.Sprintf(`{%s\fnMicrosoft YaHei\fs38\b1\1c&HFAF4F1&\3c&H221710&\bord2\shad1}%s`, posTag, escapeASSText(text)), nil
+}
+
+func (p *Player) ExternalSubtitle(original, translation, position string) error {
+	p.extSubMu.Lock()
+	defer p.extSubMu.Unlock()
+	event, err := buildExternalSubtitleASS(original, translation, position)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	connected := p.conn != nil
+	p.mu.Unlock()
+	if !connected {
+		return nil
+	}
+	if event == "" {
+		return p.Command("osd-overlay", externalSubtitleOverlayID, "none", "")
+	}
+	return p.Command("osd-overlay", externalSubtitleOverlayID, "ass-events", event, 1280, 720)
+}
+
 func (p *Player) Subtitle(text string) error {
 	p.subMu.Lock()
 	defer p.subMu.Unlock()
@@ -420,7 +593,11 @@ func (p *Player) Subtitle(text string) error {
 	}
 	p.mu.Lock()
 	old := p.subtitle
-	file := filepath.Join(p.root, "build", "bin", "subtitle-cache", fmt.Sprintf("mpv-%d-%d.srt", os.Getpid(), time.Now().UnixNano()))
+	dir := p.dataDir
+	if dir == "" {
+		dir = p.root
+	}
+	file := filepath.Join(dir, "subtitle-cache", fmt.Sprintf("mpv-%d-%d.srt", os.Getpid(), time.Now().UnixNano()))
 	p.mu.Unlock()
 	if e := os.MkdirAll(filepath.Dir(file), 0700); e != nil {
 		return e
@@ -448,10 +625,11 @@ func (p *Player) Close() {
 	p.start.Lock()
 	defer p.start.Unlock()
 	p.mu.Lock()
-	cmd, done, c, sub := p.cmd, p.done, p.conn, p.subtitle
+	cmd, done, c, sub, child := p.cmd, p.done, p.conn, p.subtitle, p.child
+	p.child = 0
 	p.mu.Unlock()
 	if c != nil {
-		p.Command("quit")
+		_ = p.Command("quit")
 		c.Close()
 	}
 	if cmd != nil {
@@ -462,6 +640,21 @@ func (p *Player) Close() {
 		}
 	}
 	if sub != "" {
-		os.Remove(sub)
+		_ = os.Remove(sub)
+	}
+	if child != 0 {
+		select {
+		case p.ui <- func() { destroyWindowProc.Call(child) }:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	select {
+	case <-p.uiStop:
+	default:
+		close(p.uiStop)
+	}
+	select {
+	case <-p.uiDone:
+	case <-time.After(500 * time.Millisecond):
 	}
 }

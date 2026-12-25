@@ -14,6 +14,18 @@ import (
 	"time"
 )
 
+type batchRecoverableError struct {
+	reason string
+	msg    string
+}
+
+func (e *batchRecoverableError) Error() string { return e.msg }
+
+func isBatchRecoverable(err error) bool {
+	var target *batchRecoverableError
+	return errors.As(err, &target)
+}
+
 func translate(ctx context.Context, profile storedProfile, cues []Cue) error {
 	items := make([]map[string]any, len(cues))
 	for i, c := range cues {
@@ -40,6 +52,7 @@ func translate(ctx context.Context, profile storedProfile, cues []Cue) error {
 	}
 	client := &http.Client{Timeout: 90 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
 	jsonFallback := false
+	formatRetries := 0
 	for attempt := 0; attempt < 4; attempt++ {
 		data, _ := json.Marshal(body)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, profile.BaseURL+"/chat/completions", bytes.NewReader(data))
@@ -67,6 +80,7 @@ func translate(ctx context.Context, profile storedProfile, cues []Cue) error {
 		if response.StatusCode == 400 && !jsonFallback && body["response_format"] != nil && strings.Contains(strings.ToLower(string(data)), "response_format") {
 			delete(body, "response_format")
 			jsonFallback = true
+			attempt--
 			continue
 		}
 		if response.StatusCode == 429 || response.StatusCode >= 500 {
@@ -107,14 +121,22 @@ func translate(ctx context.Context, profile storedProfile, cues []Cue) error {
 		}
 		choice := result.Choices[0]
 		if choice.Message.Refusal != "" || choice.FinishReason == "content_filter" {
-			return errors.New("AI 服务拒绝翻译当前内容")
+			diagnostics.Event("subtitle.translate.rejected", map[string]any{"provider": profile.Provider, "finish_reason": choice.FinishReason, "refusal": choice.Message.Refusal != "", "segments": len(cues)})
+			return &batchRecoverableError{reason: "content_filter", msg: "AI 服务拒绝翻译当前内容"}
 		}
 		if choice.FinishReason != "stop" && choice.FinishReason != "" {
-			return errors.New("AI 返回不完整，请调整模型后重新开启字幕")
+			diagnostics.Event("subtitle.translate.incomplete", map[string]any{"provider": profile.Provider, "finish_reason": choice.FinishReason, "segments": len(cues)})
+			return &batchRecoverableError{reason: "incomplete", msg: "AI 返回不完整，请调整模型后重新开启字幕"}
 		}
 		content := responseText(choice.Message.Content)
 		if err := applyTranslations(content, cues); err != nil {
-			return err
+			diagnostics.Event("subtitle.translate.format_error", map[string]any{"provider": profile.Provider, "finish_reason": choice.FinishReason, "segments": len(cues)})
+			if formatRetries < 1 {
+				formatRetries++
+				attempt--
+				continue
+			}
+			return &batchRecoverableError{reason: "format", msg: err.Error()}
 		}
 		return nil
 	}
@@ -141,9 +163,8 @@ func responseText(raw json.RawMessage) string {
 func applyTranslations(content string, cues []Cue) error {
 	text := strings.TrimSpace(content)
 	if strings.HasPrefix(text, "```") {
-		if n := strings.IndexByte(text, '\n'); n >= 0 {
-			text = text[n+1:]
-		}
+		text = strings.TrimPrefix(text, "```json")
+		text = strings.TrimPrefix(text, "```")
 		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), "```"))
 	}
 	var output struct {

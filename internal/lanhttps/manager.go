@@ -89,12 +89,17 @@ func validate(s Settings) error {
 	return nil
 }
 
+var legoLogOnce sync.Once
+
 // Configure preserves existing account and certificate data for the same domain.
 func Configure(dir string, s Settings) (*Manager, error) {
 	s.Domain = strings.ToLower(strings.TrimSpace(s.Domain))
 	m, err := Open(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		if s.Domain == "" || s.ID == "" || s.Token == "" {
+			return nil, err
+		}
+		m = nil
 	}
 	if m == nil {
 		m = &Manager{dir: dir}
@@ -115,13 +120,23 @@ func Configure(dir string, s Settings) (*Manager, error) {
 	return m, m.save()
 }
 
-func (m *Manager) Domain() string { return m.settings.Domain }
+func (m *Manager) Domain() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.settings.Domain
+}
 
 // Credentials is used only by the explicit credential reveal action.
-func (m *Manager) Credentials() (string, string) { return m.settings.ID, m.settings.Token }
+func (m *Manager) Credentials() (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.settings.ID, m.settings.Token
+}
 
 // CertificateReady checks the cached certificate without requesting or renewing it.
 func (m *Manager) CertificateReady() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	c, err := m.loadCertificate()
 	return err == nil && time.Now().After(c.Leaf.NotBefore) && time.Now().Before(c.Leaf.NotAfter)
 }
@@ -182,18 +197,27 @@ func (m *Manager) loadCertificate() (*tls.Certificate, error) {
 
 // Ensure obtains or renews using DNS-01; no inbound Internet ports are needed.
 func (m *Manager) Ensure() error {
+	return m.EnsureContext(context.Background())
+}
+
+func (m *Manager) EnsureContext(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current, oldErr := m.loadCertificate()
-	if oldErr == nil && time.Until(current.Leaf.NotAfter) > 0 {
+	if oldErr == nil && time.Until(current.Leaf.NotAfter) > 0 && time.Now().After(current.Leaf.NotBefore) {
 		m.cert.Store(current)
 	}
-	if oldErr == nil && time.Until(current.Leaf.NotAfter) > 30*24*time.Hour {
+	if oldErr == nil && time.Until(current.Leaf.NotAfter) > 30*24*time.Hour && time.Now().After(current.Leaf.NotBefore) {
 		m.cert.Store(current)
 		return nil
 	}
 	// Provider/library diagnostics are deliberately not sent to application logs.
-	legolog.Logger = log.New(io.Discard, "", 0)
+	legoLogOnce.Do(func() {
+		legolog.Logger = log.New(io.Discard, "", 0)
+	})
 	if len(m.settings.AccountKey) == 0 {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -252,6 +276,9 @@ func (m *Manager) Ensure() error {
 		message = regexp.MustCompile(`https?://\S+`).ReplaceAllString(message, "[URL]")
 		return fmt.Errorf("证书签发或续期失败：%s", message)
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	oldCert, oldKey := m.settings.Certificate, m.settings.PrivateKey
 	m.settings.Certificate = resource.Certificate
 	m.settings.PrivateKey = resource.PrivateKey
@@ -294,7 +321,14 @@ func (m *Manager) Renew(ctx context.Context, report func(error)) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			report(m.Ensure())
+			if latest, err := Open(m.dir); err == nil {
+				m.mu.Lock()
+				if latest.settings.Domain != m.settings.Domain || latest.settings.ID != m.settings.ID || latest.settings.Token != m.settings.Token {
+					m.settings = latest.settings
+				}
+				m.mu.Unlock()
+			}
+			report(m.EnsureContext(ctx))
 		}
 	}
 }

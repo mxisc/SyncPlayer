@@ -3,7 +3,9 @@ package device
 import (
 	"encoding/binary"
 	"math"
+	"syncplayer/internal/script"
 	"testing"
+	"time"
 )
 
 func TestHandyWireFormats(t *testing.T) {
@@ -59,6 +61,15 @@ func TestStationaryHandyTargetStopsOnArrival(t *testing.T) {
 		t.Fatal("stationary target did not request hold", err)
 	}
 }
+func TestHandyMoveRejectsOutOfRangeDuration(t *testing.T) {
+	c := &Controller{handyV4: true}
+	for _, d := range []time.Duration{0, -time.Millisecond, script.MaxSegmentDuration + time.Millisecond} {
+		if err := c.handyMove(0.5, d, true); err == nil {
+			t.Fatalf("expected error for duration %v", d)
+		}
+	}
+}
+
 func TestSupportedHandyModels(t *testing.T) {
 	for _, name := range []string{"The Handy", "OHD_hw0_0904", "OHD_hw4_1234"} {
 		if !supportedHandy(name) {
@@ -69,5 +80,66 @@ func TestSupportedHandyModels(t *testing.T) {
 		if supportedHandy(name) {
 			t.Fatal("unrelated device classified as Handy")
 		}
+	}
+}
+
+func TestValidatePatternAndDirectMoveValidation(t *testing.T) {
+	// Handy 2 Pro full stroke (105mm) in 100ms = 1050 mm/s <= 1200 mm/s
+	if err := ValidatePattern([]script.Action{{At: 0, Pos: 0}, {At: 100, Pos: 100}, {At: 200, Pos: 0}}); err != nil {
+		t.Fatalf("valid Handy 2 Pro fast pattern rejected: %v", err)
+	}
+	// Slow ramp: 0->50 (52.5mm) in 4000ms = 13.1 mm/s >= 5 mm/s
+	if err := ValidatePattern([]script.Action{{At: 0, Pos: 0}, {At: 4000, Pos: 50}, {At: 8000, Pos: 0}}); err != nil {
+		t.Fatalf("valid slow ramp rejected: %v", err)
+	}
+	// Stationary hold (delta=0) is allowed
+	if err := ValidatePattern([]script.Action{{At: 0, Pos: 50}, {At: 2000, Pos: 50}, {At: 3000, Pos: 100}}); err != nil {
+		t.Fatalf("stationary hold rejected: %v", err)
+	}
+	invalidPatterns := [][]script.Action{
+		nil,
+		{{At: 0, Pos: 0}},
+		{{At: -10, Pos: 0}, {At: 500, Pos: 100}},
+		{{At: 30, Pos: 50}, {At: 500, Pos: 100}},
+		{{At: 0, Pos: 0}, {At: 0, Pos: 100}},
+		{{At: 0, Pos: 0}, {At: 49, Pos: 20}},     // interval < 50ms (> 10Hz)
+		{{At: 0, Pos: 0}, {At: 50, Pos: 60}},     // 63mm / 50ms = 1260 mm/s > 1200 mm/s
+		{{At: 0, Pos: 0}, {At: 5000, Pos: 10}},   // 10.5mm / 5s = 2.1 mm/s < 5 mm/s
+		{{At: 0, Pos: 0}, {At: 10001, Pos: 100}}, // single segment > 10s
+		{{At: 0, Pos: 0}, {At: 500, Pos: 101}},
+		{{At: 0, Pos: -1}, {At: 500, Pos: 50}},
+		{{At: 0, Pos: 0}, {At: 60001, Pos: 100}},
+	}
+	for i, p := range invalidPatterns {
+		if err := ValidatePattern(p); err == nil {
+			t.Fatalf("case %d: expected invalid pattern error", i)
+		}
+	}
+
+	c := New()
+	defer c.Disconnect()
+	for _, tc := range []struct {
+		pos float64
+		ms  int64
+	}{
+		{-1, 500},
+		{101, 500},
+		{math.NaN(), 500},
+		{math.Inf(1), 500},
+		{50, 49},
+		{50, 10001},
+	} {
+		if err := c.MoveHandy(tc.pos, tc.ms); err == nil {
+			t.Fatalf("expected validation error for pos=%v ms=%d", tc.pos, tc.ms)
+		}
+	}
+	if err := c.MoveHandy(50, 500); err == nil {
+		t.Fatal("expected disconnected error from MoveHandy")
+	}
+	if err := c.RunHandyPattern([]script.Action{{At: 0, Pos: 0}, {At: 500, Pos: 100}}); err == nil {
+		t.Fatal("expected disconnected error from RunHandyPattern")
+	}
+	if err := c.RunHandyPattern([]script.Action{{At: 0, Pos: 0}}); err == nil {
+		t.Fatal("expected validation error from RunHandyPattern")
 	}
 }

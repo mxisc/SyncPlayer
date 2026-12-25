@@ -11,10 +11,10 @@ function trapTab(event:KeyboardEvent){if(event.key!=='Tab')return;const fields=A
 onMounted(()=>dialog.value?.focus());
 onMounted(async()=>{try{const s=await api().DeoHTTPSStatus();if(!alive)return;domain.value=s.domain;savedDomain.value=s.domain;id.value=s.id;hasToken.value=s.has_token;localIP.value=s.local_ip;message.value=s.message||(s.ready?'已配置，证书有效':'')}catch{message.value='无法读取 HTTPS 配置'}});
 onBeforeUnmount(()=>{alive=false;token.value='';revealedToken.value='';id.value=''});
-async function save(){if(busy.value)return;busy.value=true;message.value='正在保存并申请证书，DNS 验证可能需要数分钟，请保持窗口打开…';try{await api().ConfigureDeoHTTPS(domain.value,id.value,token.value,agree.value);token.value='';id.value='';emit('saved')}catch(e){message.value=String(e)}finally{busy.value=false}}
+async function save(){if(busy.value)return;busy.value=true;message.value='正在保存并申请证书，DNS 验证可能需要数分钟，请保持窗口打开…';try{await api().ConfigureDeoHTTPS(domain.value,id.value,token.value||revealedToken.value,agree.value);token.value='';revealedToken.value='';id.value='';emit('saved')}catch(e){message.value=String(e)}finally{busy.value=false}}
 </script>
 <template>
-<div class="https-backdrop" @keydown.stop="trapTab" @keydown.esc.prevent="!busy&&emit('close')">
+<div class="https-backdrop" @click.self="dialog?.focus()" @keydown.stop="trapTab" @keydown.esc.prevent="!busy&&emit('close')">
  <section ref="dialog" class="https-dialog" role="dialog" aria-modal="true" aria-labelledby="https-title" tabindex="-1">
   <div class="section-heading"><h2 id="https-title">配置 DeoVR 远程 HTTPS</h2><button :disabled="busy" aria-label="关闭配置" @click="emit('close')">×</button></div>
   <p><strong>仅支持 DeoVR Classic；新版 DeoVR（原 Hyper）暂不支持。</strong></p><p>首次使用需要准备自己的域名和 DNSPod Token。配置只在本机加密保存，申请及续期时会连接 DNSPod 和证书服务。</p>

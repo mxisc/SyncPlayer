@@ -7,16 +7,25 @@ import (
 )
 
 // MotionClock schedules original endpoints against one monotonic playback anchor.
-// Long straight segments are split only to bound unattended movement, never across a turn.
+// Straight segments are sent unbroken up to MaxSegmentDuration (10s) so slow ramps
+// do not oscillate, and StopOnTarget is enabled for holds, slow segments, and split
+// segments while fast continuous strokes keep StopOnTarget = false.
+const (
+	MaxSegmentDuration   = 10 * time.Second
+	slowMoveDuration     = time.Second
+	slowMoveMinPctPerSec = 35.0
+)
+
 type MotionClock struct {
-	Actions []Action
-	Rate    float64
-	MS      int64
-	Anchor  time.Time
-	next    int
-	started bool
-	Hold    bool
-	endMS   *float64
+	Actions      []Action
+	Rate         float64
+	MS           int64
+	Anchor       time.Time
+	next         int
+	started      bool
+	Hold         bool
+	StopOnTarget bool
+	endMS        *float64
 }
 
 // Finish retains pending endpoints up to the playback end, not later script content.
@@ -55,23 +64,35 @@ func (c *MotionClock) Next(now time.Time) (pos float64, duration time.Duration, 
 	duration = deadline.Sub(now)
 	pos = float64(next.Pos) / 100
 	c.Hold = i == 0 || c.Actions[i-1].Pos == next.Pos
+	slow := duration > slowMoveDuration
+	if !slow && i > 0 && next.At > c.Actions[i-1].At {
+		speedPctPerSec := math.Abs(float64(next.Pos-c.Actions[i-1].Pos)) / (float64(next.At-c.Actions[i-1].At) / 1000.0) * c.Rate
+		if speedPctPerSec < slowMoveMinPctPerSec {
+			slow = true
+		}
+	}
 	if c.Hold {
 		// Reach a stationary target once, then wait until the plateau ends.
 		// The command duration bounds initial positioning, while deadline keeps
 		// the whole hold interval free of repeated motion commands.
 		duration = max(time.Millisecond, min(500*time.Millisecond, duration))
+		c.StopOnTarget = true
 		c.next++
-	} else if duration > 500*time.Millisecond {
-		duration = 500 * time.Millisecond
+	} else if duration > MaxSegmentDuration {
+		duration = MaxSegmentDuration
 		deadline = now.Add(duration)
+		c.StopOnTarget = true
 		if i > 0 {
 			prev := c.Actions[i-1]
-			target := c.PositionMS(deadline)
-			fraction := (target - float64(prev.At)) / float64(next.At-prev.At)
-			pos = (float64(prev.Pos) + float64(next.Pos-prev.Pos)*fraction) / 100
+			if next.At > prev.At {
+				target := c.PositionMS(deadline)
+				fraction := (target - float64(prev.At)) / float64(next.At-prev.At)
+				pos = (float64(prev.Pos) + float64(next.Pos-prev.Pos)*fraction) / 100
+			}
 		}
 	} else {
 		// A late endpoint remains queued. Submit it before advancing to the next.
+		c.StopOnTarget = slow
 		c.next++
 		duration = max(time.Millisecond, duration)
 	}

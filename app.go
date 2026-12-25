@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/wailsapp/wails/v2/pkg/options"
 	wr "github.com/wailsapp/wails/v2/pkg/runtime"
 	"math"
 	"net/url"
@@ -16,8 +17,10 @@ import (
 	"syncplayer/internal/diagnostics"
 	"syncplayer/internal/handy"
 	"syncplayer/internal/library"
+	"syncplayer/internal/mcpserver"
 	"syncplayer/internal/media"
 	"syncplayer/internal/player"
+	"syncplayer/internal/playhistory"
 	"syncplayer/internal/script"
 	"syncplayer/internal/subtitles"
 	"time"
@@ -27,14 +30,21 @@ type App struct {
 	seekToastMu         sync.Mutex
 	seekToastGeneration uint64
 	fullscreenRestore   fullscreenWindowRestore
+	historyPath         string
+	historyMu           sync.Mutex
+	history             *playhistory.Session
+	historyStop         chan struct{}
+	historyDone         chan struct{}
 	ctx                 context.Context
 	device              *device.Controller
 	handy               *handy.Client
 	deviceMode          string
 	mu                  sync.Mutex
+	modeMu              sync.Mutex
 	outputMu            sync.Mutex
 	syncSource          string
 	audioPath           string
+	audioAnalyzedPath   string
 	audioDeoSource      string
 	audioGeneration     uint64
 	audioCancel         context.CancelFunc
@@ -52,10 +62,16 @@ type App struct {
 	mediaLoaded         bool
 	libraryOpen         bool
 	deoScriptSource     string
+	deoItemID           string
+	deoMediaPath        string
+	vrSubtitlePath      string
 	library             *library.Store
 	deoConnectionMode   string
 	deoAutoCancel       context.CancelFunc
 	deoAutoDone         chan struct{}
+	launchMu            sync.Mutex
+	pendingLaunchPath   string
+	mcp                 *mcpserver.Server
 }
 
 func NewApp() (*App, error) {
@@ -69,10 +85,12 @@ func NewApp() (*App, error) {
 		return nil, e
 	}
 	layout := applayout.Resolve(exe)
-	a := &App{device: device.New(), media: server, lastCycle: -1, subtitles: subtitles.New(layout.Root, layout.Data), player: player.New(layout.Root), playbackMode: "mpv", deoConnectionMode: "remote"}
+	a := &App{device: device.New(), media: server, lastCycle: -1, subtitles: subtitles.New(layout.Root, layout.Data), player: player.New(layout.Root, layout.Data), playbackMode: "mpv", deoConnectionMode: "remote"}
 	a.handy = handy.New()
+	a.historyPath = filepath.Join(layout.Data, playhistory.Filename)
 	a.deviceMode = "bluetooth"
 	a.library = library.New(filepath.Join(filepath.Dir(exe), "settings", "library.json"))
+	a.media.SetVRStorePath(filepath.Join(filepath.Dir(exe), "settings", "vr-formats.json"))
 	a.deo = deovr.New(func(reason string) {
 		if reason == "disconnect" || reason == "video.changed" {
 			a.mu.Lock()
@@ -83,20 +101,33 @@ func NewApp() (*App, error) {
 			if reason == "disconnect" || a.audioDeoSource != a.deo.Snapshot().Source {
 				a.setAudioMediaLocked("", "")
 			}
+			a.deoItemID = ""
+			a.deoMediaPath = ""
 			a.mu.Unlock()
 		}
-		a.Stop()
+		go a.Stop()
 	})
 	return a, nil
 }
-func (a *App) startup(ctx context.Context) { a.ctx = ctx; diagnostics.Event("app.ui_ready", nil) }
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	a.startPlaybackHistory()
+	a.startMCP()
+	diagnostics.Event("app.ui_ready", nil)
+}
 func (a *App) shutdown(ctx context.Context) {
 	diagnostics.Event("app.shutdown.begin", nil)
+	a.stopMCP()
+	if a.historyStop != nil {
+		close(a.historyStop)
+		<-a.historyDone
+	}
 	a.stopDeoAuto()
 	a.mu.Lock()
 	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
 	a.subtitles.Stop()
+	a.subtitles.StopExternalTranslation()
 	a.library.Cancel()
 	a.deo.Disconnect()
 	a.player.Close()
@@ -105,9 +136,23 @@ func (a *App) shutdown(ctx context.Context) {
 	a.media.Close()
 	diagnostics.Event("app.shutdown.end", nil)
 }
-func (a *App) Connect(address string) error                        { return a.device.Connect(address) }
+func (a *App) Connect(address string) error {
+	a.mu.Lock()
+	mode := a.deviceMode
+	a.mu.Unlock()
+	if mode != "bluetooth" {
+		return errors.New("请先选择蓝牙模式")
+	}
+	return a.device.Connect(address)
+}
 func (a *App) DiscoverDevices() ([]device.DiscoveredDevice, error) { return a.device.Discover() }
 func (a *App) ConnectDevice(name, identity string) error {
+	a.mu.Lock()
+	mode := a.deviceMode
+	a.mu.Unlock()
+	if mode != "bluetooth" {
+		return errors.New("请先选择蓝牙模式")
+	}
 	return a.device.ConnectDevice(name, identity)
 }
 func (a *App) Disconnect() error { return errors.Join(a.device.Disconnect(), a.handy.Disconnect()) }
@@ -245,7 +290,11 @@ func (a *App) Tick(ms int64, stroke bool, vibration bool) error {
 		}
 	}
 	if deviceMode == "internet" {
-		return a.handy.Tick(actions, ms, rate, stroke && len(actions.Actions) > 1 && ms < actions.Actions[len(actions.Actions)-1].At)
+		active := stroke && len(actions.Actions) > 1 && ms < actions.Actions[len(actions.Actions)-1].At
+		a.outputMu.Unlock()
+		err := a.handy.Tick(actions, ms, rate, active)
+		a.outputMu.Lock()
+		return err
 	}
 	if a.device.State().Kind == "handy-bluetooth" {
 		if !stroke || len(actions.Actions) < 2 {
@@ -327,10 +376,12 @@ func (a *App) Tick(ms int64, stroke bool, vibration bool) error {
 }
 
 func (a *App) FinishPlaybackOutput() error {
+	a.outputMu.Lock()
+	defer a.outputMu.Unlock()
 	if a.DeviceState().Kind == "handy-bluetooth" {
 		return a.device.FinishHandyScript()
 	}
-	return a.Stop()
+	return a.stopOutput()
 }
 func (a *App) OpenScript() (result map[string]interface{}, err error) {
 	diagnostics.Event("script.select.begin", nil)
@@ -364,8 +415,46 @@ type VideoSelection struct {
 	Kind    string                 `json:"kind"`
 	Name    string                 `json:"name"`
 	URL     string                 `json:"url"`
+	ItemID  string                 `json:"item_id,omitempty"`
 	Script  map[string]interface{} `json:"script"`
 	Warning string                 `json:"warning"`
+}
+
+func (a *App) SetInitialLaunchArgs(args []string, workingDir string) {
+	if path := resolveLaunchMedia(args, workingDir); path != "" {
+		a.launchMu.Lock()
+		a.pendingLaunchPath = path
+		a.launchMu.Unlock()
+	}
+}
+
+func (a *App) onSecondInstance(data options.SecondInstanceData) {
+	if a.ctx != nil {
+		wr.WindowUnminimise(a.ctx)
+		wr.WindowShow(a.ctx)
+	}
+	path := resolveLaunchMedia(data.Args, data.WorkingDirectory)
+	if path == "" {
+		return
+	}
+	a.launchMu.Lock()
+	a.pendingLaunchPath = path
+	a.launchMu.Unlock()
+	diagnostics.Event("app.second_instance.open", map[string]any{"extension": filepath.Ext(path)})
+	if a.ctx != nil {
+		wr.EventsEmit(a.ctx, "launch:open-media")
+	}
+}
+
+func (a *App) ConsumeLaunchMedia() (*VideoSelection, error) {
+	a.launchMu.Lock()
+	path := a.pendingLaunchPath
+	a.pendingLaunchPath = ""
+	a.launchMu.Unlock()
+	if path == "" {
+		return nil, nil
+	}
+	return a.loadVideo(path)
 }
 
 func (a *App) OpenVideo() (result *VideoSelection, err error) {
@@ -385,13 +474,15 @@ func (a *App) OpenVideo() (result *VideoSelection, err error) {
 	return a.loadVideo(p)
 }
 func (a *App) loadVideo(p string) (*VideoSelection, error) {
+	vr := a.isDeo()
 	audio := library.IsAudio(p)
-	if a.isDeo() && audio {
+	if vr && audio {
 		return nil, errors.New("音声请使用本地播放")
 	}
 	a.Stop()
 	a.mu.Lock()
 	a.script = script.Script{}
+	a.deoScriptSource = ""
 	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
 	ext := strings.ToLower(filepath.Ext(p))
@@ -418,8 +509,7 @@ func (a *App) loadVideo(p string) (*VideoSelection, error) {
 		selection.Warning = "同名脚本无法读取，设备同步已关闭"
 	}
 	var loadErr error
-	if a.isDeo() {
-
+	if vr {
 		var streamURL string
 		streamURL, loadErr = a.media.Select(p)
 		if loadErr == nil {
@@ -431,13 +521,24 @@ func (a *App) loadVideo(p string) (*VideoSelection, error) {
 	if loadErr != nil {
 		a.mu.Lock()
 		a.script = script.Script{}
+		a.deoScriptSource = ""
 		a.mu.Unlock()
 		return nil, loadErr
 	}
 	a.subtitles.Select(p)
+	if !vr {
+		if srtPath := subtitles.ExternalPathForMedia(p); srtPath != "" {
+			if info, statErr := os.Stat(srtPath); statErr == nil && !info.IsDir() {
+				_, loadErr := a.subtitles.LoadExternal(srtPath)
+				diagnostics.Event("subtitle.external.auto", map[string]any{"loaded": loadErr == nil})
+			}
+		}
+	}
 	a.mu.Lock()
 	if a.playbackMode == "mpv" {
 		a.setAudioMediaLocked(p, "")
+	} else {
+		a.deoScriptSource = a.deo.Snapshot().Source
 	}
 	a.audioOnly = audio
 	a.mediaLoaded = true
@@ -478,6 +579,11 @@ func (a *App) OpenLibraryVideo(id string) (*VideoSelection, error) {
 	if e != nil {
 		return nil, e
 	}
+	if a.isDeo() {
+		a.mu.Lock()
+		a.vrSubtitlePath = p
+		a.mu.Unlock()
+	}
 	return a.loadVideo(p)
 }
 
@@ -487,7 +593,7 @@ func (a *App) PlaybackLayout(x, y, w, h, viewport, overlay float64) error {
 	}
 	err := a.player.Layout(x, y, w, h, viewport, overlay)
 	a.mu.Lock()
-	show := a.mediaLoaded && !a.audioOnly && !a.libraryOpen
+	show := a.playbackMode == "mpv" && a.mediaLoaded && !a.audioOnly && !a.libraryOpen
 	a.mu.Unlock()
 	a.player.Visible(show)
 	return err
@@ -504,13 +610,19 @@ func (a *App) SetPlaybackMode(mode string) error {
 	if mode != "mpv" && mode != "deovr" {
 		return errors.New("播放模式无效")
 	}
+	a.modeMu.Lock()
+	defer a.modeMu.Unlock()
 	a.stopDeoAuto()
 	a.mu.Lock()
+	prevMode := a.playbackMode
 	target := a.deoConnectionMode
 	a.mu.Unlock()
 	a.media.Close()
 	if mode == "deovr" && target == "remote" {
 		if err := a.media.StartLAN(); err != nil {
+			if prevMode == "deovr" {
+				a.startDeoAuto()
+			}
 			return err
 		}
 		a.refreshDeoCatalog()
@@ -518,12 +630,15 @@ func (a *App) SetPlaybackMode(mode string) error {
 
 	a.Stop()
 	a.subtitles.Stop()
+	a.subtitles.StopExternalTranslation()
 	a.player.Command("set_property", "pause", true)
 	a.deo.Disconnect()
 	a.mu.Lock()
 	a.playbackMode = mode
 	a.audioOnly = false
 	a.mediaLoaded = false
+	a.deoItemID = ""
+	a.deoMediaPath = ""
 	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
 	a.player.Visible(false)
@@ -534,14 +649,16 @@ func (a *App) SetPlaybackMode(mode string) error {
 	return nil
 }
 func (a *App) ConnectDeo(host string) error {
+	a.modeMu.Lock()
+	defer a.modeMu.Unlock()
 	if !a.isDeo() {
 		return errors.New("请先选择 DeoVR 模式")
 	}
+	a.stopDeoAuto()
 	if err := a.deo.Connect(host); err != nil {
+		a.startDeoAuto()
 		return err
 	}
-	a.mu.Lock()
-	a.mu.Unlock()
 	return nil
 }
 
@@ -555,26 +672,45 @@ func (a *App) FollowDeoMedia(source string) *VideoSelection {
 	a.mu.Lock()
 	a.script = script.Script{}
 	a.deoScriptSource = ""
+	a.deoItemID = ""
+	a.deoMediaPath = ""
 	a.setAudioMediaLocked("", "")
 	a.mu.Unlock()
-	path := a.media.Resolve(a.deo.ReportedPath(source))
+	reported := a.deo.ReportedPath(source)
+	itemID := a.media.ResolveID(reported)
+	path := a.media.Resolve(reported)
 	if path == "" && a.deo.IsLocal() {
 		path = a.deo.LocalFile(source)
 	}
 	if path == "" {
-		raw := a.deo.ReportedPath(source)
+		raw := reported
 		if u, err := url.Parse(raw); err == nil {
 			raw = u.Path
 		}
 		path = a.library.UniqueName(filepath.Base(strings.ReplaceAll(raw, "\\", "/")))
+	}
+	if itemID == "" && path != "" {
+		for _, item := range a.library.Snapshot().Items {
+			if item.Kind == "audio" {
+				continue
+			}
+			if p, err := a.library.Path(item.ID); err == nil && strings.EqualFold(filepath.Clean(p), filepath.Clean(path)) {
+				itemID = item.ID
+				break
+			}
+		}
 	}
 	if path == "" {
 		result.Warning = "未找到本地视频路径，设备动作已停止"
 		return result
 	}
 	result.Name = filepath.Base(path)
+	result.ItemID = itemID
 	a.mu.Lock()
 	if a.playbackMode == "deovr" && a.deo.Snapshot().Source == source {
+		a.deoItemID = itemID
+		a.deoMediaPath = path
+		a.vrSubtitlePath = ""
 		a.setAudioMediaLocked(path, source)
 	}
 	a.mu.Unlock()
@@ -646,6 +782,44 @@ func (a *App) PlaybackSubtitle(text string) error {
 	}
 	return a.player.Subtitle(text)
 }
+func (a *App) PlaybackExternalSubtitle(original, translation, position string) error {
+	if a.isDeo() {
+		return nil
+	}
+	return a.player.ExternalSubtitle(original, translation, position)
+}
+func (a *App) OpenSubtitle() (*subtitles.ExternalState, error) {
+	if a.isDeo() {
+		return nil, errors.New("DeoVR 模式暂不支持外挂字幕")
+	}
+	p, e := wr.OpenFileDialog(a.ctx, wr.OpenDialogOptions{
+		Title:   "选择字幕",
+		Filters: []wr.FileFilter{{DisplayName: "SRT 字幕", Pattern: "*.srt"}},
+	})
+	if e != nil || p == "" {
+		return nil, e
+	}
+	state, err := a.subtitles.LoadExternal(p)
+	if err != nil {
+		return nil, err
+	}
+	return &state, nil
+}
+func (a *App) ClearExternalSubtitle() subtitles.ExternalState {
+	return a.subtitles.ClearExternal()
+}
+func (a *App) ExternalSubtitleState() subtitles.ExternalState {
+	return a.subtitles.ExternalSnapshot()
+}
+func (a *App) StopExternalTranslation() {
+	a.subtitles.StopExternalTranslation()
+}
+func (a *App) TranslateExternalSubtitle(key string) error {
+	if a.isDeo() {
+		return errors.New("DeoVR 模式暂不支持外挂字幕")
+	}
+	return a.subtitles.TranslateExternal(key)
+}
 
 func (a *App) PlaybackSeekToast(forward bool) error {
 	if a.isDeo() {
@@ -699,6 +873,92 @@ func (a *App) StopSubtitles()                               { a.subtitles.Stop()
 func (a *App) ResetSubtitleCache() error                    { return a.subtitles.ResetCache() }
 func (a *App) SubtitleState(position int64) subtitles.State { return a.subtitles.Snapshot(position) }
 
+type VRSubtitleTarget struct {
+	Name             string `json:"name"`
+	Selected         bool   `json:"selected"`
+	HasSRT           bool   `json:"has_srt"`
+	HasTranslatedSRT bool   `json:"has_translated_srt"`
+}
+
+func (a *App) resolveVRSubtitlePath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.vrSubtitlePath != "" {
+		return a.vrSubtitlePath
+	}
+	return a.deoMediaPath
+}
+
+func isRegularFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func vrSubtitleTargetFor(p string) VRSubtitleTarget {
+	if p == "" {
+		return VRSubtitleTarget{}
+	}
+	return VRSubtitleTarget{
+		Name:             filepath.Base(p),
+		Selected:         true,
+		HasSRT:           isRegularFile(subtitles.ExternalPathForMedia(p)),
+		HasTranslatedSRT: isRegularFile(subtitles.TranslatedSRTPathForMedia(p)),
+	}
+}
+
+func (a *App) VRSubtitleTarget() VRSubtitleTarget {
+	return vrSubtitleTargetFor(a.resolveVRSubtitlePath())
+}
+
+func (a *App) SelectVRSubtitleLibraryVideo(id string) (VRSubtitleTarget, error) {
+	p, err := a.library.Path(id)
+	if err != nil {
+		return VRSubtitleTarget{}, err
+	}
+	a.mu.Lock()
+	a.vrSubtitlePath = p
+	a.mu.Unlock()
+	return a.VRSubtitleTarget(), nil
+}
+
+func (a *App) GenerateVRSubtitles(key, language string, lowSpeech, bilingual bool) error {
+	p := a.resolveVRSubtitlePath()
+	if p == "" {
+		return errors.New("请先选择视频")
+	}
+	return a.subtitles.GenerateSRT(p, key, language, lowSpeech, bilingual)
+}
+
+func (a *App) TranslateVRSRT(key string, bilingual bool) (bool, error) {
+	p := a.resolveVRSubtitlePath()
+	if p == "" {
+		return false, errors.New("请先选择视频")
+	}
+	srtPath := subtitles.ExternalPathForMedia(p)
+	if !isRegularFile(srtPath) {
+		chosen, err := wr.OpenFileDialog(a.ctx, wr.OpenDialogOptions{
+			Title:            "选择字幕",
+			DefaultDirectory: filepath.Dir(p),
+			Filters:          []wr.FileFilter{{DisplayName: "SRT 字幕", Pattern: "*.srt"}},
+		})
+		if err != nil || chosen == "" {
+			return false, err
+		}
+		srtPath = chosen
+	}
+	if err := a.subtitles.TranslateAndExportExternalSRT(p, srtPath, key, bilingual); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (a *App) ExportCurrentSubtitles(bilingual bool) (string, error) {
+	return a.subtitles.ExportCurrentSRT(bilingual)
+}
+
 type PlaybackSnapshot struct {
 	TimeMS           float64 `json:"time_ms"`
 	DurationMS       float64 `json:"duration_ms"`
@@ -721,7 +981,7 @@ type PlaybackSnapshot struct {
 
 func (a *App) ReportPlayback(event string, s PlaybackSnapshot) {
 	switch event {
-	case "play", "playing", "pause", "seeking", "seeked", "ended", "waiting", "error", "loadedmetadata", "parameters", "snapshot", "js_error", "sync.attached":
+	case "play", "playing", "pause", "seeking", "seeked", "ended", "waiting", "error", "loadedmetadata", "parameters", "snapshot", "js_error", "sync.attached", "input_error", "cursor_error":
 	default:
 		return
 	}
@@ -754,4 +1014,35 @@ func (a *App) CopyDeoMediaAddress() {
 	if address := a.DeoMediaAddress(); address != "" {
 		wr.ClipboardSetText(a.ctx, address)
 	}
+}
+
+func (a *App) DeoCatalogVRFormats() []media.VRFormatInfo {
+	items := a.media.CatalogVRFormats()
+	if len(items) == 0 && len(a.library.Snapshot().Items) > 0 {
+		a.refreshDeoCatalog()
+		items = a.media.CatalogVRFormats()
+	}
+	return items
+}
+
+func (a *App) DeoCurrentItemID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.deoItemID
+}
+
+func (a *App) DeoVRFormat(id string) (media.VRFormatInfo, error) {
+	if id == "" {
+		a.mu.Lock()
+		id = a.deoItemID
+		a.mu.Unlock()
+	}
+	if id == "" {
+		return media.VRFormatInfo{}, errors.New("未选择视频")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.media.ItemVRFormat(ctx, id)
 }

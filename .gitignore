@@ -28,3 +28,5 @@
 *.jsonl
 *.tmp
 *.bak
+/cmd/portable/payload.zip
+/cmd/portable/*.syso

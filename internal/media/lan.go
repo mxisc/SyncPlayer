@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syncplayer/internal/diagnostics"
 	"syncplayer/internal/lanhttps"
+	"syscall"
 	"time"
 )
 
@@ -47,13 +49,19 @@ func deoVideoIDs(entries map[string]CatalogEntry) map[string]int32 {
 }
 
 func (s *Server) start(host string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.server != nil {
-		return nil
-	}
-	port := "0"
 	lan := !net.ParseIP(host).IsLoopback()
+	s.mu.Lock()
+	if s.server != nil {
+		sameMode := s.lan == lan
+		s.mu.Unlock()
+		if sameMode {
+			return nil
+		}
+		return errors.New("媒体服务模式冲突")
+	}
+	s.mu.Unlock()
+
+	port := "0"
 	if lan {
 		port = "8787"
 	}
@@ -78,19 +86,35 @@ func (s *Server) start(host string) error {
 	if err != nil {
 		return err
 	}
-	s.baseURL = "http://" + l.Addr().String()
+	baseURL := "http://" + l.Addr().String()
+	var tlsCancel context.CancelFunc
 	if httpsManager != nil {
-		s.baseURL = "https://" + httpsManager.Domain()
+		baseURL = "https://" + httpsManager.Domain()
 		l = tls.NewListener(l, httpsManager.TLSConfig())
-		ctx, cancel := context.WithCancel(context.Background())
-		s.tlsCancel = cancel
+		var ctx context.Context
+		ctx, tlsCancel = context.WithCancel(context.Background())
 		go httpsManager.Renew(ctx, func(err error) {
 			diagnostics.Event("media.https.renew", map[string]any{"success": err == nil})
 		})
 	}
+	s.mu.Lock()
+	if s.server != nil {
+		s.mu.Unlock()
+		if tlsCancel != nil {
+			tlsCancel()
+		}
+		_ = l.Close()
+		return nil
+	}
+	if s.thumbCtx == nil || s.thumbCtx.Err() != nil {
+		s.thumbCtx, s.thumbCancel = context.WithCancel(context.Background())
+	}
+	s.baseURL = baseURL
+	s.tlsCancel = tlsCancel
 	s.lan = lan
 	s.server = &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	server := s.server
+	s.mu.Unlock()
 	go server.Serve(l)
 	return nil
 }
@@ -117,11 +141,51 @@ func (s *Server) Address() string {
 	}
 	return s.baseURL + "/" + s.token + "/"
 }
+func (s *Server) matchesHost(host string) bool {
+	if base, err := url.Parse(s.baseURL); err == nil && base.Host != "" && host == base.Host {
+		return true
+	}
+	return false
+}
+func extractCatalogID(path, prefix string) string {
+	if filePrefix := prefix + "file/"; strings.HasPrefix(path, filePrefix) {
+		return strings.Split(strings.TrimPrefix(path, filePrefix), "/")[0]
+	}
+	if hsItemPrefix := prefix + "heresphere/item/"; strings.HasPrefix(path, hsItemPrefix) {
+		id := strings.TrimSuffix(strings.TrimPrefix(path, hsItemPrefix), ".json")
+		if id != "" && !strings.Contains(id, "/") {
+			return id
+		}
+	}
+	if itemPrefix := prefix + "item/"; strings.HasPrefix(path, itemPrefix) && strings.HasSuffix(path, ".json") {
+		id := strings.TrimSuffix(strings.TrimPrefix(path, itemPrefix), ".json")
+		if id != "" && !strings.Contains(id, "/") {
+			return id
+		}
+	}
+	return ""
+}
 func (s *Server) SetCatalog(entries map[string]CatalogEntry) {
+	cloned := make(map[string]CatalogEntry, len(entries))
+	for k, v := range entries {
+		cloned[k] = v
+	}
 	s.mu.Lock()
-	s.catalog = entries
+	s.catalog = cloned
 	s.mu.Unlock()
-	s.probeCatalog(entries)
+	s.probeCatalog(cloned)
+}
+func (s *Server) ResolveID(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.server == nil || !s.matchesHost(u.Host) {
+		return ""
+	}
+	return extractCatalogID(u.Path, s.catalogPrefix())
 }
 func (s *Server) Resolve(raw string) string {
 	u, err := url.Parse(raw)
@@ -130,23 +194,25 @@ func (s *Server) Resolve(raw string) string {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.server == nil {
-		return ""
-	}
-	base, _ := url.Parse(s.baseURL)
-	if u.Host != base.Host {
+	if s.server == nil || !s.matchesHost(u.Host) {
 		return ""
 	}
 	if s.path != "" && u.Path == s.route() {
 		return s.path
 	}
-	prefix := s.catalogPrefix() + "file/"
-	if strings.HasPrefix(u.Path, prefix) {
-		id := strings.Split(strings.TrimPrefix(u.Path, prefix), "/")[0]
+	if id := extractCatalogID(u.Path, s.catalogPrefix()); id != "" {
 		return s.catalog[id].Path
 	}
 	return ""
 }
+func matchingSRT(video string) string {
+	path := strings.TrimSuffix(video, filepath.Ext(video)) + ".srt"
+	if stat, err := os.Lstat(path); err == nil && stat.Mode().IsRegular() {
+		return path
+	}
+	return ""
+}
+
 func (s *Server) serveCatalog(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.RLock()
 	prefix := s.catalogPrefix()
@@ -158,6 +224,18 @@ func (s *Server) serveCatalog(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	route := strings.TrimPrefix(r.URL.Path, prefix)
+	if route == "" && isHereSphereRootRequest(r) {
+		if isHereSphereBrowserPageRequest(r) {
+			w.Header().Set("HereSphere-JSON-Version", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, prefix+"heresphere", http.StatusFound)
+			return true
+		}
+		return s.serveHereSphere(w, r, base, prefix, "heresphere", entries)
+	}
+	if route == "heresphere" || route == "heresphere/" || route == "heresphere.json" || strings.HasPrefix(route, "heresphere/") {
+		return s.serveHereSphere(w, r, base, prefix, route, entries)
+	}
 	if route == "web" {
 		s.portal(w, r, base, prefix, entries)
 		return true
@@ -205,6 +283,28 @@ func (s *Server) serveCatalog(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
+	if strings.HasPrefix(route, "subtitles/") && strings.HasSuffix(route, ".srt") {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(route, "subtitles/"), ".srt")
+		entry, ok := entries[id]
+		if !ok {
+			http.NotFound(w, r)
+			return true
+		}
+		path := matchingSRT(entry.Path)
+		if path == "" {
+			http.NotFound(w, r)
+			return true
+		}
+		w.Header().Set("Content-Type", "application/x-subrip")
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeFile(w, r, path)
+		return true
+	}
 	if strings.HasPrefix(route, "item/") {
 		id := strings.TrimSuffix(strings.TrimPrefix(route, "item/"), ".json")
 		e, ok := entries[id]
@@ -222,23 +322,34 @@ func (s *Server) serveCatalog(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
 		numericIDs := deoVideoIDs(entries)
-		description := map[string]any{"id": numericIDs[id], "title": e.Name, "videoLength": int(math.Ceil(metadata.Duration)), "encodings": []any{map[string]any{"name": metadata.Codec, "videoSources": []any{map[string]any{"resolution": metadata.Height, "url": base + prefix + "file/" + id + "/" + url.PathEscape(filepath.Base(e.Path))}}}}, "thumbnailUrl": base + prefix + "thumbnail/" + id + ".png", "is3d": true}
-		name := strings.ToLower(e.Name)
-		if strings.Contains(name, "_sbs") || strings.Contains(name, "_lr_") {
-			description["stereoMode"] = "sbs"
+		info := s.resolveItemVRFormat(r.Context(), id, e, metadata, true)
+		description := map[string]any{
+			"id":           numericIDs[id],
+			"title":        e.Name,
+			"videoLength":  int(math.Ceil(metadata.Duration)),
+			"encodings":    []any{map[string]any{"name": metadata.Codec, "videoSources": []any{map[string]any{"resolution": metadata.Height, "url": base + prefix + "file/" + id + "/" + url.PathEscape(filepath.Base(e.Path))}}}},
+			"thumbnailUrl": base + prefix + "thumbnail/" + id + ".png",
+			"is3d":         info.Is3D,
+			"stereoMode":   info.StereoMode,
+			"screenType":   info.ScreenType,
 		}
-		if strings.Contains(name, "_tb_") {
-			description["stereoMode"] = "tb"
+		if matchingSRT(e.Path) != "" {
+			description["plugins"] = []any{map[string]any{
+				"type": "subtitles", "pluginId": "subtitlesAI",
+				"payload": map[string]any{"title": "简体中文", "language": "zh", "isAi": false, "version": "1.0.0"},
+				"links": []any{map[string]string{"name": "zh", "url": base + prefix + "subtitles/" + id + ".srt"}},
+			}}
 		}
-		if strings.Contains(name, "_180") {
-			description["screenType"] = "dome"
-		} else if strings.Contains(name, "_360") {
-			description["screenType"] = "sphere"
-		} else if strings.Contains(name, "flat") {
-			description["screenType"] = "flat"
-			description["stereoMode"] = "off"
-		}
+		diagnostics.Event("media.deovr.format", map[string]any{
+			"screen_type": info.ScreenType,
+			"stereo_mode": info.StereoMode,
+			"is3d":        info.Is3D,
+			"source":      info.Source,
+			"width":       metadata.Width,
+			"height":      metadata.Height,
+		})
 		json.NewEncoder(w).Encode(description)
 		return true
 	}
@@ -289,17 +400,25 @@ func (s *Server) recordVideoClient(r *http.Request) {
 func (s *Server) VideoClient() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.videoClient }
 
 func (s *Server) awaitMetadata(ctx context.Context) bool {
-	s.mu.RLock()
-	ready := s.metadataReady
-	s.mu.RUnlock()
-	if ready == nil {
-		return true
-	}
-	select {
-	case <-ready:
-		return true
-	case <-ctx.Done():
-		return false
+	for {
+		s.mu.RLock()
+		ready := s.metadataReady
+		gen := s.metadataGeneration
+		s.mu.RUnlock()
+		if ready == nil {
+			return true
+		}
+		select {
+		case <-ready:
+			s.mu.RLock()
+			same := s.metadataGeneration == gen
+			s.mu.RUnlock()
+			if same {
+				return true
+			}
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 func (s *Server) portal(w http.ResponseWriter, r *http.Request, base, prefix string, entries map[string]CatalogEntry) {
@@ -321,4 +440,145 @@ func (s *Server) portal(w http.ResponseWriter, r *http.Request, base, prefix str
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	page.Execute(w, map[string]any{"Items": view, "Open": template.URL("deovr://" + base + prefix + "deovr"), "Catalog": base + prefix + "deovr"})
+}
+
+func (s *Server) getVRStore() *vrStore {
+	s.mu.RLock()
+	store := s.vrStore
+	s.mu.RUnlock()
+	return store
+}
+
+func (s *Server) ensureVisualProbe(ctx context.Context, id string, e CatalogEntry, meta VideoMetadata) *VisualProbeResult {
+	store := s.getVRStore()
+	info, err := os.Stat(e.Path)
+	var size, modTime int64
+	if err == nil {
+		size = info.Size()
+		modTime = info.ModTime().Unix()
+		if cached, ok := store.getVisual(id, size, modTime); ok {
+			return &cached
+		}
+	}
+	s.visualOnce.Do(func() { s.visualSlots = make(chan struct{}, 2) })
+	val, err, _ := s.visualGroup.Do(id, func() (any, error) {
+		if size > 0 {
+			if cached, ok := store.getVisual(id, size, modTime); ok {
+				return cached, nil
+			}
+		}
+		select {
+		case s.visualSlots <- struct{}{}:
+			defer func() { <-s.visualSlots }()
+		case <-ctx.Done():
+			return VisualProbeResult{}, ctx.Err()
+		}
+		res, err := probeVisual(ctx, e.Path, meta.Duration)
+		if err != nil {
+			return VisualProbeResult{}, err
+		}
+		if size > 0 {
+			store.setVisual(id, size, modTime, res)
+		}
+		return res, nil
+	})
+	if err != nil {
+		return nil
+	}
+	res, ok := val.(VisualProbeResult)
+	if !ok {
+		return nil
+	}
+	return &res
+}
+
+func (s *Server) resolveItemVRFormat(ctx context.Context, id string, e CatalogEntry, meta VideoMetadata, allowVisual bool) VRFormatInfo {
+	store := s.getVRStore()
+	var visualPtr *VisualProbeResult
+	if allowVisual && NeedsVisualProbe(meta) {
+		visualPtr = s.ensureVisualProbe(ctx, id, e, meta)
+	} else if !allowVisual {
+		if info, err := os.Stat(e.Path); err == nil {
+			if cached, ok := store.getVisual(id, info.Size(), info.ModTime().Unix()); ok {
+				visualPtr = &cached
+			}
+		}
+	}
+
+	finalFmt := ResolveVRFormat(e.Name, meta, visualPtr)
+	out := VRFormatInfo{
+		ID:         id,
+		Name:       e.Name,
+		ScreenType: finalFmt.ScreenType,
+		StereoMode: finalFmt.StereoMode,
+		Is3D:       finalFmt.StereoMode != "off",
+		Source:     finalFmt.Source,
+
+		Width:  meta.Width,
+		Height: meta.Height,
+	}
+	return out
+}
+
+func (s *Server) probeSingleMetadata(ctx context.Context, id string, path string) (VideoMetadata, bool) {
+	if m, ok := s.videoMetadata(id); ok {
+		return m, true
+	}
+	pc, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pc, ToolPath("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,sample_aspect_ratio,r_frame_rate,duration:stream_tags:stream_side_data:format=duration:format_tags", "-of", "json", path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	data, err := cmd.Output()
+	if err != nil {
+		return VideoMetadata{}, false
+	}
+	m, err := parseMetadata(data)
+	if err != nil {
+		return VideoMetadata{}, false
+	}
+	m.ID = id
+	s.mu.Lock()
+	if s.metadata == nil {
+		s.metadata = map[string]VideoMetadata{}
+	}
+	s.metadata[id] = m
+	s.mu.Unlock()
+	return m, true
+}
+
+func (s *Server) CatalogVRFormats() []VRFormatInfo {
+	s.mu.RLock()
+	entries := make(map[string]CatalogEntry, len(s.catalog))
+	for k, v := range s.catalog {
+		entries[k] = v
+	}
+	metas := make(map[string]VideoMetadata, len(s.metadata))
+	for k, v := range s.metadata {
+		metas[k] = v
+	}
+	s.mu.RUnlock()
+
+	ids := make([]string, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return strings.ToLower(entries[ids[i]].Name) < strings.ToLower(entries[ids[j]].Name)
+	})
+	out := make([]VRFormatInfo, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, s.resolveItemVRFormat(context.Background(), id, entries[id], metas[id], false))
+	}
+	return out
+}
+
+func (s *Server) ItemVRFormat(ctx context.Context, id string) (VRFormatInfo, error) {
+	s.mu.RLock()
+	e, ok := s.catalog[id]
+	s.mu.RUnlock()
+	if !ok {
+		return VRFormatInfo{}, errors.New("未找到该视频条目")
+	}
+	meta, _ := s.probeSingleMetadata(ctx, id, e.Path)
+	return s.resolveItemVRFormat(ctx, id, e, meta, true), nil
 }

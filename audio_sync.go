@@ -18,6 +18,7 @@ func (a *App) setAudioMediaLocked(path, deoSource string) {
 	a.audioPath = path
 	a.audioDeoSource = deoSource
 	a.audioSync = media.AudioSync{}
+	a.audioAnalyzedPath = ""
 }
 
 func (a *App) SetSyncSource(source string) error {
@@ -46,7 +47,7 @@ func (a *App) AudioSyncEnvelope() ([]script.Action, error) {
 		a.mu.Unlock()
 		return nil, errors.New("找不到可分析的本地媒体文件")
 	}
-	if len(a.audioSync.Envelope) != 0 {
+	if len(a.audioSync.Envelope) != 0 || a.audioAnalyzedPath == a.audioPath {
 		points := a.audioSync.Envelope
 		a.mu.Unlock()
 		return points, nil
@@ -57,7 +58,11 @@ func (a *App) AudioSyncEnvelope() ([]script.Action, error) {
 	a.audioGeneration++
 	generation := a.audioGeneration
 	path := a.audioPath
-	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Minute)
+	parent := a.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	a.audioCancel = cancel
 	a.mu.Unlock()
 	defer cancel()
@@ -73,5 +78,6 @@ func (a *App) AudioSyncEnvelope() ([]script.Action, error) {
 		return nil, err
 	}
 	a.audioSync = result
+	a.audioAnalyzedPath = path
 	return result.Envelope, nil
 }
