@@ -18,4 +18,4 @@ Whisper.cpp 的 CPU 后端 DLL 应与 `whisper-cli.exe` 放在同一目录。将
 
 分发时保留各组件随附的许可证和版权说明。Whisper.cpp 使用 MIT 许可证；模型许可证见 [Whisper LICENSE](https://github.com/openai/whisper/blob/main/LICENSE)。FFmpeg 与 MPV 按所使用构建的许可证要求分发。
 
-绿色发行包内置以上组件及 Whisper 所需的 x64 Visual C++ 运行库。完整解压后即可运行，不需要安装 Go、Node.js 或 Python；目标电脑需有 Windows WebView2 Runtime。
+绿色发行包默认内置核心播放器、FFmpeg、Whisper.cpp（CPU）及 x64 Visual C++ 运行库；语音模型（约 465 MB）与可选 NVIDIA CUDA 加速包（约 640 MB）可在软件「字幕翻译」内一键下载并自动校验安装，也可以按上表手动放入对应目录。打包脚本默认不打入模型与 CUDA 组件，如需离线全量打包可附加 `-IncludeModel -IncludeCuda`。

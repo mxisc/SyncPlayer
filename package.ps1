@@ -1,4 +1,8 @@
-param([string]$Version = '1.0.0')
+param(
+ [string]$Version = '1.0.0',
+ [switch]$IncludeModel,
+ [switch]$IncludeCuda
+)
 $ErrorActionPreference = 'Stop'
 $repoRoot = $PSScriptRoot
 $releaseName = "SyncPlayer-$Version-windows-x64"
@@ -20,13 +24,16 @@ $files = [ordered]@{
  'runtime/whisper/ggml.dll' = 'runtime/whisper/ggml.dll'
  'runtime/whisper/ggml-base.dll' = 'runtime/whisper/ggml-base.dll'
  'runtime/whisper/LICENSE' = 'runtime/whisper/LICENSE'
- 'runtime/models/ggml-small.bin' = 'runtime/models/ggml-small.bin'
  'runtime/models/LICENSE-whisper.txt' = 'runtime/models/LICENSE-whisper.txt'
  'runtime/licenses/MPV-Copyright.txt' = 'runtime/licenses/MPV-Copyright.txt'
  'runtime/licenses/MPV-LICENSE.GPL' = 'runtime/licenses/MPV-LICENSE.GPL'
  'README.md' = 'README.md'
  'NATIVE-DEPENDENCIES.md' = 'NATIVE-DEPENDENCIES.md'
  'LICENSE' = 'LICENSE'
+}
+
+if ($IncludeModel) {
+ $files['runtime/models/ggml-small.bin'] = 'runtime/models/ggml-small.bin'
 }
 
 $cpuBackends = @(Get-ChildItem (Join-Path $repoRoot 'runtime/whisper/ggml-cpu-*.dll') -File)
@@ -37,7 +44,10 @@ foreach ($backend in $cpuBackends) {
 }
 
 $cudaDir = Join-Path $repoRoot 'runtime/whisper/cuda'
-$hasCuda = Test-Path -LiteralPath (Join-Path $cudaDir 'whisper-cli.exe') -PathType Leaf
+$hasCuda = $IncludeCuda -and (Test-Path -LiteralPath (Join-Path $cudaDir 'whisper-cli.exe') -PathType Leaf)
+if ($IncludeCuda -and -not $hasCuda) {
+ throw 'Requested -IncludeCuda but runtime/whisper/cuda/whisper-cli.exe is missing.'
+}
 if ($hasCuda) {
  $cudaFiles = @('whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cuda.dll',
                 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'nvrtc64_120_0.dll', 'nvrtc-builtins64_124.dll')

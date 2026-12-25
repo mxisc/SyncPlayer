@@ -128,6 +128,7 @@ func (a *App) shutdown(ctx context.Context) {
 	a.mu.Unlock()
 	a.subtitles.Stop()
 	a.subtitles.StopExternalTranslation()
+	a.subtitles.CancelRuntimeDownload()
 	a.library.Cancel()
 	a.deo.Disconnect()
 	a.player.Close()
@@ -631,6 +632,7 @@ func (a *App) SetPlaybackMode(mode string) error {
 	a.Stop()
 	a.subtitles.Stop()
 	a.subtitles.StopExternalTranslation()
+	a.subtitles.CancelRuntimeDownload()
 	a.player.Command("set_property", "pause", true)
 	a.deo.Disconnect()
 	a.mu.Lock()
@@ -872,6 +874,15 @@ func (a *App) DeleteAIKey(provider string) (subtitles.AISettings, error) {
 func (a *App) StopSubtitles()                               { a.subtitles.Stop() }
 func (a *App) ResetSubtitleCache() error                    { return a.subtitles.ResetCache() }
 func (a *App) SubtitleState(position int64) subtitles.State { return a.subtitles.Snapshot(position) }
+func (a *App) SubtitleRuntimeStatus() subtitles.RuntimeStatus {
+	return a.subtitles.RuntimeStatus()
+}
+func (a *App) DownloadSubtitleRuntime(component string) error {
+	return a.subtitles.DownloadRuntime(component)
+}
+func (a *App) CancelSubtitleRuntimeDownload() {
+	a.subtitles.CancelRuntimeDownload()
+}
 
 type VRSubtitleTarget struct {
 	Name             string `json:"name"`

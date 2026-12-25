@@ -78,4 +78,4 @@ Movies/
 ./package.ps1 -Version 1.0.1
 ```
 
-输出为 `dist/SyncPlayer-<版本>-windows-x64.zip`。压缩包内置必要运行依赖和语音模型，顶层可直接运行 `SyncPlayer.exe`，不包含个人设置、密钥、日志或字幕缓存。
+输出为 `dist/SyncPlayer-<版本>-windows-x64.zip`。默认发行包内置核心运行依赖（MPV、FFmpeg、Whisper CPU），语音模型和可选 CUDA 加速包可在软件「字幕翻译」中按需一键下载；不包含个人设置、密钥、日志或字幕缓存。

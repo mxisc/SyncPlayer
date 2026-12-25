@@ -75,6 +75,8 @@ type Service struct {
 	extCancel          context.CancelFunc
 	extExportPath      string
 	extExportBilingual bool
+
+	runtime runtimeDownloader
 }
 
 func cloneCues(cues []Cue) []Cue {

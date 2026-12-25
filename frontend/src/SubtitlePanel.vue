@@ -7,6 +7,7 @@ type Cue=SubtitleCue;
 type State={running:boolean;message:string;processed_ms:number;progress?:number;cues:Cue[]};
 type VRTarget={name:string;selected:boolean;has_srt:boolean;has_translated_srt:boolean};
 type ExternalState={loaded:boolean;name:string;running:boolean;message:string;progress?:number;translated:boolean;cues:Cue[]};
+type RuntimeStatus={model_installed:boolean;cuda_installed:boolean;downloading?:string;progress:number;downloaded_mb:number;total_mb:number;stage?:string;message?:string;error?:string};
 type Provider={id:string;name:string;base_url:string};
 type Profile={provider:string;base_url:string;model:string;json_mode:boolean;has_key:boolean;model_selected:boolean};
 type Settings={selected:string;providers:Provider[];profiles:Profile[]};
@@ -26,6 +27,9 @@ type API={
  ExportCurrentSubtitles:(bilingual:boolean)=>Promise<string>;
  ExternalSubtitleState:()=>Promise<ExternalState>;
  StopExternalTranslation:()=>Promise<void>;
+ SubtitleRuntimeStatus:()=>Promise<RuntimeStatus>;
+ DownloadSubtitleRuntime:(component:string)=>Promise<void>;
+ CancelSubtitleRuntimeDownload:()=>Promise<void>;
 };
 const bridge=()=>(window as unknown as {go?:{main?:{App?:API}}}).go?.main?.App;
 const api=()=>bridge()!;
@@ -39,6 +43,33 @@ async function persist(){const settings=await api().SaveAIProfile(draft(),key.va
 const enabled=ref(false),bilingual=ref(false),key=ref(''),language=ref(''),busy=ref(false),message=ref(''),processed=ref(0),hasCues=ref(false);
 const vrTarget=ref<VRTarget>({name:'',selected:false,has_srt:false,has_translated_srt:false});
 const vrGenerating=ref(false),vrTranslating=ref(false),vrProgress=ref(0);
+const runtimeReady=ref(false);
+const runtimeStatus=ref<RuntimeStatus>({model_installed:true,cuda_installed:false,progress:0,downloaded_mb:0,total_mb:0});
+let runtimeTimer:number|undefined;
+async function refreshRuntimeStatus(){
+ if(!bridge())return;
+ try{
+  const st=await api().SubtitleRuntimeStatus();
+  runtimeStatus.value=st;
+  runtimeReady.value=true;
+  if(st.downloading&&runtimeTimer===undefined){
+   runtimeTimer=window.setInterval(()=>{void refreshRuntimeStatus()},500);
+  }else if(!st.downloading&&runtimeTimer!==undefined){
+   window.clearInterval(runtimeTimer);runtimeTimer=undefined;
+  }
+ }catch{}
+}
+async function downloadRuntime(component:'model'|'cuda'){
+ if(!bridge()||runtimeStatus.value.downloading)return;
+ try{
+  await api().DownloadSubtitleRuntime(component);
+  await refreshRuntimeStatus();
+ }catch(error){message.value=String(error)}
+}
+async function cancelRuntimeDownload(){
+ if(!bridge())return;
+ try{await api().CancelSubtitleRuntimeDownload();await refreshRuntimeStatus();}catch{}
+}
 const jobActive=computed(()=>enabled.value||vrGenerating.value||vrTranslating.value);
 const modelDialog=ref<HTMLDialogElement|null>(null),modelLoading=ref(false),models=ref<string[]>([]),modelQuery=ref(''),modelError=ref(''),modelLimit=ref(100);let modelRequest=0;
 const filteredModels=computed(()=>models.value.filter(id=>id.toLocaleLowerCase().includes(modelQuery.value.trim().toLocaleLowerCase())));
@@ -175,8 +206,8 @@ watch(enabled,updateCaption);
 watch(()=>props.source,()=>{if(props.vrMode){void refreshVRTarget();return;}generation++;enabled.value=false;busy.value=false;cues=[];processed.value=0;message.value='';clearTrack();bridge()?.StopSubtitles().catch(()=>{});});
 watch(()=>props.selectedId,()=>{if(props.vrMode)void refreshVRTarget();});
 watch(()=>props.vrMode,vr=>{generation++;enabled.value=false;vrGenerating.value=false;vrTranslating.value=false;vrProgress.value=0;busy.value=false;cues=[];processed.value=0;message.value='';clearTrack();if(vr)void refreshVRTarget();});
-onMounted(()=>{const app=bridge();if(!app)return;app.AISettings().then(async settings=>{applySettings(settings);if(!savedKey.value||!model.value)showSettings.value=true;if(!model.value&&savedKey.value)await fetchModels()}).catch(error=>message.value=String(error));if(props.vrMode)void refreshVRTarget();timer=window.setInterval(readState,500);});
-onBeforeUnmount(()=>{closeModels();generation++;window.clearInterval(timer);clearTrack();key.value='';bridge()?.StopSubtitles().catch(()=>{});bridge()?.StopExternalTranslation().catch(()=>{});});
+onMounted(()=>{const app=bridge();if(!app)return;app.AISettings().then(async settings=>{applySettings(settings);if(!savedKey.value||!model.value)showSettings.value=true;if(!model.value&&savedKey.value)await fetchModels()}).catch(error=>message.value=String(error));void refreshRuntimeStatus();if(props.vrMode)void refreshVRTarget();timer=window.setInterval(readState,500);});
+onBeforeUnmount(()=>{closeModels();generation++;window.clearInterval(timer);window.clearInterval(runtimeTimer);runtimeTimer=undefined;clearTrack();key.value='';bridge()?.StopSubtitles().catch(()=>{});bridge()?.StopExternalTranslation().catch(()=>{});});
 </script>
 <template>
   <section class="side-section">
@@ -193,8 +224,24 @@ onBeforeUnmount(()=>{closeModels();generation++;window.clearInterval(timer);clea
       <label class="field">API Key<input v-model="key" type="password" :placeholder="savedKey?'已保存，留空使用现有 Key':'填写 API Key'" autocomplete="off" spellcheck="false" @change="fetchModels" :disabled="jobActive||busy||modelLoading"></label>
       <div class="key-actions"><button :disabled="jobActive||busy||!configReady||!baseURL.trim()||modelLoading||(!key.trim()&&!savedKey)" @click="saveKey">{{modelLoading?'获取中…':'获取模型'}}</button><button v-if="savedKey" :disabled="jobActive||busy" @click="deleteKey">删除密钥</button></div>
       <label class="inline-field"><span>原文语言</span><select v-model="language" :disabled="jobActive||busy"><option value="">自动识别</option><option value="ja">日语</option><option value="en">英语</option><option value="zh">中文</option></select></label>
+      <div v-if="runtimeReady" class="runtime-box">
+        <div class="runtime-row"><span>语音模型</span><span v-if="runtimeStatus.model_installed" class="auto-tag">已安装</span><button v-else class="subtle-btn" :disabled="!!runtimeStatus.downloading" @click="downloadRuntime('model')">下载 (465 MB)</button></div>
+        <div class="runtime-row"><span>CUDA 加速 (N卡)</span><span v-if="runtimeStatus.cuda_installed" class="auto-tag">已安装</span><button v-else class="subtle-btn" :disabled="!!runtimeStatus.downloading" @click="downloadRuntime('cuda')">下载 (640 MB)</button></div>
+      </div>
       <button class="subtle-reset" :disabled="busy||modelLoading" title="清除所有媒体的字幕缓存" @click="resetSubtitleCache">重置字幕缓存</button>
     </div>
+    <div v-if="runtimeReady&&!runtimeStatus.model_installed&&!runtimeStatus.downloading&&!showSettings" class="runtime-prompt">
+      <span>本地字幕需先下载语音模型</span>
+      <button class="subtle-btn" @click="downloadRuntime('model')">一键下载 (465 MB)</button>
+    </div>
+    <div v-if="runtimeStatus.downloading" class="runtime-progress-wrap">
+      <div class="runtime-row"><span class="runtime-msg">{{runtimeStatus.message||'正在下载…'}}</span><button class="subtle-btn" @click="cancelRuntimeDownload">取消</button></div>
+      <div class="vr-progress" role="progressbar" :aria-valuenow="runtimeStatus.progress" aria-valuemin="0" aria-valuemax="100">
+        <div class="vr-progress-track"><div class="vr-progress-fill" :style="{width:runtimeStatus.progress+'%'}"></div></div>
+        <span class="vr-progress-pct">{{runtimeStatus.progress}}%</span>
+      </div>
+    </div>
+    <div v-else-if="runtimeStatus.error" class="subtitle-status" role="status">{{runtimeStatus.message||runtimeStatus.error}}</div>
     <template v-if="vrMode">
       <div class="vr-target-row"><span class="vr-target-name" :title="vrTarget.name">{{vrTarget.name||'在媒体库中选择视频'}}</span><span v-if="vrTarget.has_translated_srt" class="auto-tag">已有 .zh.srt</span></div>
       <div class="channel-switches"><label>双语字幕<input type="checkbox" role="switch" v-model="bilingual" :disabled="jobActive||busy"></label></div>
@@ -222,4 +269,4 @@ onBeforeUnmount(()=>{closeModels();generation++;window.clearInterval(timer);clea
 .subtitle-heading{display:flex;align-items:baseline;gap:8px;min-width:0}.current-model{font-size:10px!important;color:#8fa1bc;background:transparent;border:0;border-radius:3px;padding:0!important;max-width:130px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:400}.current-model:hover{color:#becaff;background:transparent}.model-dialog{width:min(600px,calc(100vw - 48px));max-height:75dvh;padding:20px;background:#131b29;color:#dce5f4;border:1px solid #35415a;border-radius:15px;box-shadow:0 24px 100px #0009}.model-dialog::backdrop{background:#050810b8}.model-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}.model-dialog h2{font-size:17px;margin:0}.model-dialog header button{padding:6px 10px;background:transparent;border:0}.model-search{width:100%;margin-bottom:12px}.model-results{max-height:50dvh;overflow:auto;scrollbar-width:thin;scrollbar-color:#35415a transparent;display:flex;flex-direction:column;gap:5px}.model-results>button{display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;font-size:13px;overflow-wrap:anywhere;padding:12px;background:#1a2435;border-color:#29364b}.model-results>button:hover{background:#263451;border-color:#6374a1}.model-results>button span{color:#8c9fc1}.model-empty{padding:28px 12px;text-align:center;color:#a3b2cb;display:flex;align-items:center;flex-direction:column;gap:16px}.model-error{color:#e9b297}
 .subtitle-status{font-size:13px;line-height:1.6;color:#a9b8d1;overflow-wrap:anywhere}.video-stage video::cue{color:#fff;background:rgba(0,0,0,.72);font-size:20px;font-family:Segoe UI,Microsoft YaHei,sans-serif}</style>
 
-<style>.subtitle-head-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}.subtitle-settings{display:flex;flex-direction:column;gap:10px;padding:10px;border-radius:6px;background:var(--dream-inset,#111620);border:1px solid var(--dream-border,#2c3548)}.subtle-reset{font-size:12px;padding:7px 10px}.key-actions{display:flex;gap:8px}.key-actions button{flex:1;font-size:12px;padding:8px}.vr-target-row{display:flex;align-items:center;gap:8px}.vr-target-name{flex:1;min-width:0;font-size:12px;color:#b8c4d5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vr-target-row button{flex-shrink:0;font-size:12px;padding:6px 10px}.vr-progress{display:flex;align-items:center;gap:8px}.vr-progress-track{flex:1;height:6px;border-radius:999px;background:#111620;border:1px solid #2c3548;overflow:hidden}.vr-progress-fill{height:100%;background:#7887ef;transition:width .25s ease}.vr-progress-pct{font-size:11px;color:#9eb0cc;font-variant-numeric:tabular-nums;min-width:34px;text-align:right}</style>
+<style>.subtitle-head-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}.subtitle-settings{display:flex;flex-direction:column;gap:10px;padding:10px;border-radius:6px;background:var(--dream-inset,#111620);border:1px solid var(--dream-border,#2c3548)}.subtle-reset{font-size:12px;padding:7px 10px}.key-actions{display:flex;gap:8px}.key-actions button{flex:1;font-size:12px;padding:8px}.vr-target-row{display:flex;align-items:center;gap:8px}.vr-target-name{flex:1;min-width:0;font-size:12px;color:#b8c4d5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vr-target-row button{flex-shrink:0;font-size:12px;padding:6px 10px}.vr-progress{display:flex;align-items:center;gap:8px}.vr-progress-track{flex:1;height:6px;border-radius:999px;background:#111620;border:1px solid #2c3548;overflow:hidden}.vr-progress-fill{height:100%;background:#7887ef;transition:width .25s ease}.vr-progress-pct{font-size:11px;color:#9eb0cc;font-variant-numeric:tabular-nums;min-width:34px;text-align:right}.runtime-box{display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px solid var(--dream-border,#262e3c)}.runtime-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:#b8c4d5}.runtime-prompt,.runtime-progress-wrap{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:6px;background:var(--dream-inset,#111620);border:1px solid var(--dream-border,#2c3548);font-size:12px;color:#b8c4d5}.runtime-prompt{flex-direction:row;align-items:center;justify-content:space-between}.runtime-msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}</style>

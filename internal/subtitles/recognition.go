@@ -36,10 +36,13 @@ type recognitionEvent struct {
 }
 
 func checkNativeRuntime(root string) error {
-	for _, p := range []string{"runtime/ffmpeg/ffmpeg.exe", "runtime/whisper/whisper-cli.exe", "runtime/models/ggml-small.bin"} {
+	for _, p := range []string{"runtime/ffmpeg/ffmpeg.exe", "runtime/whisper/whisper-cli.exe"} {
 		if _, err := os.Stat(filepath.Join(root, p)); err != nil {
 			return errors.New("本地识别组件缺失，请使用完整发布包")
 		}
+	}
+	if !modelInstalled(root) {
+		return errors.New("尚未下载语音模型，请在「字幕翻译」中点击「下载语音模型」")
 	}
 	return nil
 }
